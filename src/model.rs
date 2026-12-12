@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -152,6 +153,8 @@ pub struct BarSettings {
     pub max_history: usize,
     #[serde(default = "default_ignored_apps")]
     pub ignored_apps: BTreeSet<String>,
+    #[serde(default)]
+    pub lang: Lang,
 }
 
 impl Default for BarSettings {
@@ -164,6 +167,7 @@ impl Default for BarSettings {
             sound_on_timer: true,
             max_history: 200,
             ignored_apps: default_ignored_apps(),
+            lang: Lang::default(),
         }
     }
 }
@@ -185,18 +189,20 @@ pub struct BarData {
 
 impl Default for BarData {
     fn default() -> Self {
+        let settings = BarSettings::default();
+        let draft_title = settings.lang.pick("Черновик", "Scratchpad").to_string();
         Self {
             next_id: 2,
             clips: Vec::new(),
             notes: vec![NotePage {
                 id: 1,
-                title: "Черновик".to_string(),
+                title: draft_title,
                 content: String::new(),
                 updated_at: Local::now(),
             }],
             todos: Vec::new(),
             timers: Vec::new(),
-            settings: BarSettings::default(),
+            settings,
         }
     }
 }
@@ -223,9 +229,14 @@ impl BarData {
             if let Ok(mut parsed) = serde_json::from_str::<BarData>(&raw) {
                 if parsed.notes.is_empty() {
                     let id = parsed.alloc_id();
+                    let title = parsed
+                        .settings
+                        .lang
+                        .pick("Черновик", "Scratchpad")
+                        .to_string();
                     parsed.notes.push(NotePage {
                         id,
-                        title: "Черновик".to_string(),
+                        title,
                         content: String::new(),
                         updated_at: Local::now(),
                     });
@@ -515,13 +526,17 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn format_relative_time(dt: DateTime<Local>) -> String {
+pub fn format_relative_time(dt: DateTime<Local>, lang: Lang) -> String {
     let now = Local::now();
     let secs = (now - dt).num_seconds().max(0);
     if secs < 45 {
-        "только что".to_string()
+        lang.pick("только что", "just now").to_string()
     } else if secs < 3600 {
-        format!("{} м назад", secs / 60)
+        if lang == Lang::Ru {
+            format!("{} м назад", secs / 60)
+        } else {
+            format!("{}m ago", secs / 60)
+        }
     } else if dt.date_naive() == now.date_naive() {
         dt.format("%H:%M").to_string()
     } else {

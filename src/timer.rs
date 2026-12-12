@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use chrono::{Local, NaiveTime, Timelike};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +15,12 @@ pub struct StopwatchState {
     pub laps: Vec<u64>,
 }
 
+#[allow(dead_code)]
 pub fn parse_timer_command(input: &str) -> Option<ParsedTimer> {
+    parse_timer_command_with_lang(input, Lang::En)
+}
+
+pub fn parse_timer_command_with_lang(input: &str, lang: Lang) -> Option<ParsedTimer> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -55,7 +61,11 @@ pub fn parse_timer_command(input: &str) -> Option<ParsedTimer> {
         }
         let rest_label = work[first_tok.len()..].trim();
         let label = if rest_label.is_empty() {
-            format!("До {:02}:{:02}", hh, mm)
+            if lang == Lang::Ru {
+                format!("До {:02}:{:02}", hh, mm)
+            } else {
+                format!("Until {:02}:{:02}", hh, mm)
+            }
         } else {
             rest_label.to_string()
         };
@@ -134,7 +144,11 @@ pub fn parse_timer_command(input: &str) -> Option<ParsedTimer> {
 
     let label = work[consumed_bytes..].trim();
     let final_label = if label.is_empty() {
-        format!("Таймер {}", format_duration_short(total_secs))
+        if lang == Lang::Ru {
+            format!("Таймер {}", format_duration_short(total_secs, lang))
+        } else {
+            format!("Timer {}", format_duration_short(total_secs, lang))
+        }
     } else {
         label.to_string()
     };
@@ -204,24 +218,28 @@ pub fn format_stopwatch_ms(ms: u64) -> String {
     }
 }
 
-pub fn format_duration_short(secs: u64) -> String {
+pub fn format_duration_short(secs: u64, lang: Lang) -> String {
+    let (su, mu, hu) = match lang {
+        Lang::Ru => ("с", "м", "ч"),
+        Lang::En => ("s", "m", "h"),
+    };
     if secs < 60 {
-        format!("{}с", secs)
+        format!("{}{}", secs, su)
     } else if secs < 3600 {
         let m = secs / 60;
         let s = secs % 60;
         if s == 0 {
-            format!("{}м", m)
+            format!("{}{}", m, mu)
         } else {
-            format!("{}м {}с", m, s)
+            format!("{}{} {}{}", m, mu, s, su)
         }
     } else {
         let h = secs / 3600;
         let m = (secs % 3600) / 60;
         if m == 0 {
-            format!("{}ч", h)
+            format!("{}{}", h, hu)
         } else {
-            format!("{}ч {}м", h, m)
+            format!("{}{} {}{}", h, hu, m, mu)
         }
     }
 }

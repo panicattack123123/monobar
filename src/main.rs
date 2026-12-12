@@ -2,6 +2,7 @@
 
 mod calc;
 mod clipboard;
+mod i18n;
 mod model;
 mod timer;
 mod tray;

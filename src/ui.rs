@@ -16,13 +16,14 @@ use crate::clipboard::{
     decode_png_to_rgba, spawn_daemon, write_files_to_clipboard, write_image_png_to_clipboard,
     write_text_to_clipboard, SharedState, UiEvent,
 };
+use crate::i18n::Lang;
 use crate::model::{
     format_bytes, format_relative_time, rgba_to_hsl, BarData, ClipContent, ClipEntry, HotkeyPreset,
     NotePage, TextKind, TimerEntry, TodoItem,
 };
 use crate::timer::{
     build_chime_wav, format_countdown_ms, format_duration_short, format_stopwatch_ms,
-    parse_timer_command, ParsedTimer, StopwatchState,
+    parse_timer_command_with_lang, ParsedTimer, StopwatchState,
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
@@ -71,14 +72,14 @@ impl ClipFilter {
         ClipFilter::Files,
     ];
 
-    fn label(&self) -> &'static str {
+    fn label(&self, lang: Lang) -> &'static str {
         match self {
-            ClipFilter::All => "Все",
-            ClipFilter::Pinned => "Закреплённые",
-            ClipFilter::Text => "Текст",
-            ClipFilter::Links => "Ссылки",
-            ClipFilter::Images => "Картинки",
-            ClipFilter::Files => "Файлы",
+            ClipFilter::All => lang.pick("Все", "All"),
+            ClipFilter::Pinned => lang.pick("Закреплённые", "Pinned"),
+            ClipFilter::Text => lang.pick("Текст", "Text"),
+            ClipFilter::Links => lang.pick("Ссылки", "Links"),
+            ClipFilter::Images => lang.pick("Картинки", "Images"),
+            ClipFilter::Files => lang.pick("Файлы", "Files"),
         }
     }
 }
@@ -145,7 +146,12 @@ impl MonobarApp {
         state.main_hwnd.store(hwnd, Ordering::Relaxed);
         apply_dwm_style(hwnd);
 
-        let tray = AppTray::new(cc.egui_ctx.clone(), state.clone(), hwnd).ok();
+        let init_lang = state
+            .data
+            .lock()
+            .map(|d| d.settings.lang)
+            .unwrap_or_default();
+        let tray = AppTray::new(cc.egui_ctx.clone(), state.clone(), hwnd, init_lang).ok();
         let autostart_cached = is_autostart_enabled();
         let chime_wav = Arc::new(build_chime_wav());
 
@@ -265,6 +271,14 @@ impl MonobarApp {
         }
     }
 
+    fn lang(&self) -> Lang {
+        self.state
+            .data
+            .lock()
+            .map(|d| d.settings.lang)
+            .unwrap_or_default()
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
@@ -309,10 +323,11 @@ impl MonobarApp {
                     }
                 }
                 UiEvent::TimerFinished(lbl) => {
+                    let lang = self.lang();
                     self.tab = Tab::Timers;
                     self.shown_at = Instant::now();
                     self.dwm_applied = false;
-                    self.show_toast(format!("Время вышло: {}", lbl));
+                    self.show_toast(format!("{}: {}", lang.pick("Время вышло", "Time's up"), lbl));
                 }
             }
         }
@@ -358,8 +373,9 @@ impl MonobarApp {
                         )
                     } else {
                         format!(
-                            "monobar · {} · Буфер: {}",
+                            "monobar · {} · {}: {}",
                             d.settings.hotkey.label(),
+                            d.settings.lang.pick("Буфер", "Clips"),
                             d.clips.len()
                         )
                     };
@@ -404,7 +420,8 @@ impl MonobarApp {
                         send_paste_to_window(self_hwnd, target);
                     });
                 } else {
-                    self.show_toast("Скопировано в буфер");
+                    let lang = self.lang();
+                    self.show_toast(lang.pick("Скопировано в буфер", "Copied to clipboard"));
                 }
             }
             Err(e) => {
@@ -430,7 +447,8 @@ impl MonobarApp {
             self.state.mark_dirty();
         }
         self.tab = Tab::Timers;
-        self.show_toast(format!("Таймер запущен: {}", parsed.label));
+        let lang = self.lang();
+        self.show_toast(format!("{}: {}", lang.pick("Таймер запущен", "Timer started"), parsed.label));
     }
 
     fn start_preset_timer(&mut self, secs: u64, label: &str) {
@@ -502,18 +520,20 @@ impl MonobarApp {
 
                     ui.add_space(12.0);
 
+                    let lang = self.lang();
                     // Navigation tabs
-                    self.nav_pill(ui, Tab::Clipboard, "Буфер");
-                    self.nav_pill(ui, Tab::Notes, "Заметки");
+                    self.nav_pill(ui, Tab::Clipboard, lang.pick("Буфер", "Clipboard"));
+                    self.nav_pill(ui, Tab::Notes, lang.pick("Заметки", "Notes"));
+                    let timers_word = lang.pick("Таймеры", "Timers");
                     let timer_title = if finished_timers > 0 {
-                        format!("Таймеры ({}!)", finished_timers)
+                        format!("{} ({}!)", timers_word, finished_timers)
                     } else if running_timers > 0 {
-                        format!("Таймеры ({})", running_timers)
+                        format!("{} ({})", timers_word, running_timers)
                     } else {
-                        "Таймеры".to_string()
+                        timers_word.to_string()
                     };
                     self.nav_pill(ui, Tab::Timers, &timer_title);
-                    self.nav_pill(ui, Tab::Settings, "Настройки");
+                    self.nav_pill(ui, Tab::Settings, lang.pick("Настройки", "Settings"));
 
                     // Fill remaining space as drag handle & align right controls
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -528,7 +548,10 @@ impl MonobarApp {
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(28.0, 24.0)),
                         );
-                        if close_btn.on_hover_text("Свернуть в трей (Esc)").clicked() {
+                        if close_btn
+                            .on_hover_text(lang.pick("Свернуть в трей (Esc)", "Minimize to tray (Esc)"))
+                            .clicked()
+                        {
                             self.set_visible(ctx, false);
                         }
 
@@ -549,7 +572,10 @@ impl MonobarApp {
                             .min_size(Vec2::new(36.0, 24.0)),
                         );
                         if pin_btn
-                            .on_hover_text("Закрепить окно поверх всех (не скрывать при потере фокуса)")
+                            .on_hover_text(lang.pick(
+                                "Закрепить окно поверх всех (не скрывать при потере фокуса)",
+                                "Pin window on top (keep open on blur)",
+                            ))
                             .clicked()
                         {
                             let next = !is_pinned;
@@ -600,9 +626,10 @@ impl MonobarApp {
     }
 
     fn render_clipboard_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let calc_hit: Option<CalcResult> = calc::evaluate(&self.search_query);
+        let lang = self.lang();
+        let calc_hit: Option<CalcResult> = calc::evaluate_with_lang(&self.search_query, lang);
         let timer_hit: Option<ParsedTimer> = if calc_hit.is_none() {
-            parse_timer_command(&self.search_query)
+            parse_timer_command_with_lang(&self.search_query, lang)
         } else {
             None
         };
@@ -627,9 +654,10 @@ impl MonobarApp {
                         .desired_width(ui.available_width() - 36.0)
                         .font(FontId::new(14.0, FontFamily::Proportional))
                         .hint_text(
-                            RichText::new(
+                            RichText::new(lang.pick(
                                 "Поиск по буферу, калькулятор (2450 * 0.85) или таймер (15m чай)...",
-                            )
+                                "Search clipboard, calculate (2450 * 0.85), or start timer (15m tea)...",
+                            ))
                             .color(TEXT_MUTED),
                         );
                     let resp = ui.add(te);
@@ -689,7 +717,7 @@ impl MonobarApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Enter — скопировать")
+                                        RichText::new(lang.pick("Enter — скопировать", "Enter — copy"))
                                             .font(FontId::new(11.5, FontFamily::Monospace))
                                             .color(BG_CANVAS),
                                     )
@@ -699,7 +727,11 @@ impl MonobarApp {
                                 .clicked()
                             {
                                 let _ = write_text_to_clipboard(&self.state, &cr.formatted);
-                                self.show_toast(format!("Скопировано: {}", cr.formatted));
+                                self.show_toast(format!(
+                                    "{}: {}",
+                                    lang.pick("Скопировано", "Copied"),
+                                    cr.formatted
+                                ));
                             }
                         });
                     });
@@ -714,10 +746,14 @@ impl MonobarApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Таймер {}", pt.display))
-                                .font(FontId::new(16.0, FontFamily::Monospace))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
+                            RichText::new(format!(
+                                "{} {}",
+                                lang.pick("Таймер", "Timer"),
+                                pt.display
+                            ))
+                            .font(FontId::new(16.0, FontFamily::Monospace))
+                            .color(TEXT_PRIMARY)
+                            .strong(),
                         );
                         ui.add_space(8.0);
                         ui.label(
@@ -729,7 +765,7 @@ impl MonobarApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Enter — запустить")
+                                        RichText::new(lang.pick("Enter — запустить", "Enter — start"))
                                             .font(FontId::new(11.5, FontFamily::Monospace))
                                             .color(BG_CANVAS),
                                     )
@@ -847,7 +883,11 @@ impl MonobarApp {
         if enter_action {
             if let Some(cr) = calc_hit {
                 let _ = write_text_to_clipboard(&self.state, &cr.formatted);
-                self.show_toast(format!("Скопировано: {}", cr.formatted));
+                self.show_toast(format!(
+                    "{}: {}",
+                    lang.pick("Скопировано", "Copied"),
+                    cr.formatted
+                ));
                 return;
             } else if let Some(pt) = timer_hit {
                 self.start_timer(pt);
@@ -899,7 +939,7 @@ impl MonobarApp {
                 let active = self.clip_filter == f;
                 let btn = ui.add(
                     egui::Button::new(
-                        RichText::new(f.label())
+                        RichText::new(f.label(lang))
                             .font(FontId::new(11.5, FontFamily::Proportional))
                             .color(if active { BG_CANVAS } else { TEXT_SECONDARY }),
                     )
@@ -917,9 +957,13 @@ impl MonobarApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new(format!("{} записей", filtered.len()))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                    RichText::new(format!(
+                        "{} {}",
+                        filtered.len(),
+                        lang.pick("записей", "items")
+                    ))
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(TEXT_MUTED),
                 );
             });
         });
@@ -949,9 +993,12 @@ impl MonobarApp {
                                 ui.centered_and_justified(|ui| {
                                     ui.label(
                                         RichText::new(if all_clips.is_empty() {
-                                            "Буфер пока пуст.\nСкопируй что-нибудь (Ctrl+C), и оно появится здесь."
+                                            lang.pick(
+                                                "Буфер пока пуст.\nСкопируй что-нибудь (Ctrl+C), и оно появится здесь.",
+                                                "Clipboard is empty.\nCopy something (Ctrl+C) and it will appear here.",
+                                            )
                                         } else {
-                                            "Ничего не найдено"
+                                            lang.pick("Ничего не найдено", "Nothing found")
                                         })
                                         .color(TEXT_MUTED)
                                         .font(FontId::new(13.0, FontFamily::Proportional)),
@@ -964,7 +1011,7 @@ impl MonobarApp {
                                     .show(ui, |ui| {
                                         for entry in &filtered {
                                             let is_sel = self.selected_clip_id == Some(entry.id);
-                                            let row_resp = self.render_clip_row(ui, entry, is_sel);
+                                            let row_resp = self.render_clip_row(ui, entry, is_sel, lang);
                                             if is_sel && self.scroll_to_selected {
                                                 row_resp.scroll_to_me(Some(Align::Center));
                                                 self.scroll_to_selected = false;
@@ -1003,12 +1050,15 @@ impl MonobarApp {
                             ui.set_min_height(avail_h - 26.0);
                             ui.set_min_width(right_w - 26.0);
                             if let Some(entry) = selected_entry {
-                                self.render_clip_preview(ui, ctx, &entry, auto_paste);
+                                self.render_clip_preview(ui, ctx, &entry, auto_paste, lang);
                             } else {
                                 ui.centered_and_justified(|ui| {
                                     ui.label(
-                                        RichText::new("Выбери элемент для предпросмотра")
-                                            .color(TEXT_MUTED),
+                                        RichText::new(lang.pick(
+                                            "Выбери элемент для предпросмотра",
+                                            "Select an item to preview",
+                                        ))
+                                        .color(TEXT_MUTED),
                                     );
                                 });
                             }
@@ -1023,6 +1073,7 @@ impl MonobarApp {
         ui: &mut egui::Ui,
         entry: &ClipEntry,
         selected: bool,
+        lang: Lang,
     ) -> egui::Response {
         let fill = if selected { BG_HOVER } else { BG_CARD };
         let stroke = if selected {
@@ -1084,7 +1135,13 @@ impl MonobarApp {
                             height,
                             size_bytes,
                             ..
-                        } => format!("Скриншот {}×{} · {}", width, height, format_bytes(*size_bytes)),
+                        } => format!(
+                            "{} {}×{} · {}",
+                            lang.pick("Скриншот", "Image"),
+                            width,
+                            height,
+                            format_bytes(*size_bytes)
+                        ),
                         ClipContent::Files { paths } => {
                             if paths.len() == 1 {
                                 let name = Path::new(&paths[0])
@@ -1093,7 +1150,7 @@ impl MonobarApp {
                                     .unwrap_or(&paths[0]);
                                 truncate_chars(name, 50)
                             } else {
-                                format!("{} файлов", paths.len())
+                                format!("{} {}", paths.len(), lang.pick("файлов", "files"))
                             }
                         }
                     };
@@ -1120,7 +1177,7 @@ impl MonobarApp {
                                 );
                             }
                             ui.label(
-                                RichText::new(format_relative_time(entry.created_at))
+                                RichText::new(format_relative_time(entry.created_at, lang))
                                     .font(FontId::new(10.0, FontFamily::Monospace))
                                     .color(TEXT_MUTED),
                             );
@@ -1156,10 +1213,15 @@ impl MonobarApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
         auto_paste: bool,
+        lang: Lang,
     ) {
         // Header action buttons
         ui.horizontal(|ui| {
-            let primary_lbl = if auto_paste { "Вставить (Enter)" } else { "Копировать" };
+            let primary_lbl = if auto_paste {
+                lang.pick("Вставить (Enter)", "Paste (Enter)")
+            } else {
+                lang.pick("Копировать", "Copy")
+            };
             if ui
                 .add(
                     egui::Button::new(
@@ -1178,7 +1240,7 @@ impl MonobarApp {
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Копировать")
+                        RichText::new(lang.pick("Копировать", "Copy"))
                             .font(FontId::new(11.5, FontFamily::Proportional))
                             .color(TEXT_PRIMARY),
                     )
@@ -1195,7 +1257,7 @@ impl MonobarApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Удалить")
+                            RichText::new(lang.pick("Удалить", "Delete"))
                                 .font(FontId::new(11.0, FontFamily::Proportional))
                                 .color(TEXT_MUTED),
                         )
@@ -1212,7 +1274,11 @@ impl MonobarApp {
                     self.image_cache.remove(&entry.id);
                 }
 
-                let pin_lbl = if entry.pinned { "Открепить" } else { "Закрепить" };
+                let pin_lbl = if entry.pinned {
+                    lang.pick("Открепить", "Unpin")
+                } else {
+                    lang.pick("Закрепить", "Pin")
+                };
                 if ui
                     .add(
                         egui::Button::new(
@@ -1288,7 +1354,11 @@ impl MonobarApp {
                                     .clicked()
                                 {
                                     let _ = write_text_to_clipboard(&self.state, val);
-                                    self.show_toast(format!("Скопировано: {}", val));
+                                    self.show_toast(format!(
+                                        "{}: {}",
+                                        lang.pick("Скопировано", "Copied"),
+                                        val
+                                    ));
                                 }
                             });
                             ui.add_space(4.0);
@@ -1353,7 +1423,11 @@ impl MonobarApp {
                         );
                     } else {
                         ui.label(
-                            RichText::new("Файл изображения не найден на диске").color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "Файл изображения не найден на диске",
+                                "Image file not found on disk",
+                            ))
+                            .color(TEXT_MUTED),
                         );
                     }
                 }
@@ -1387,12 +1461,16 @@ impl MonobarApp {
         ui.horizontal(|ui| {
             let meta = match &entry.content {
                 ClipContent::Text { text, .. } => format!(
-                    "{} симв. · {} стр.",
+                    "{} {} · {} {}",
                     text.chars().count(),
-                    text.lines().count().max(1)
+                    lang.pick("симв.", "chars"),
+                    text.lines().count().max(1),
+                    lang.pick("стр.", "lines")
                 ),
                 ClipContent::Image { width, height, .. } => format!("PNG {}×{}", width, height),
-                ClipContent::Files { paths } => format!("{} объект(ов)", paths.len()),
+                ClipContent::Files { paths } => {
+                    format!("{} {}", paths.len(), lang.pick("объект(ов)", "item(s)"))
+                }
             };
             ui.label(
                 RichText::new(meta)
@@ -1401,12 +1479,12 @@ impl MonobarApp {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let src = if entry.source_app.is_empty() {
-                    format_relative_time(entry.created_at)
+                    format_relative_time(entry.created_at, lang)
                 } else {
                     format!(
                         "{} · {}",
                         entry.source_app,
-                        format_relative_time(entry.created_at)
+                        format_relative_time(entry.created_at, lang)
                     )
                 };
                 ui.label(
@@ -1419,6 +1497,7 @@ impl MonobarApp {
     }
 
     fn render_notes_tab(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
         let mut add_page = false;
         let mut delete_page_id: Option<u64> = None;
 
@@ -1489,7 +1568,10 @@ impl MonobarApp {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                     .rounding(Rounding::same(6.0)),
                 )
-                .on_hover_text("Новая страница (двойной клик по вкладке — переименовать)")
+                .on_hover_text(lang.pick(
+                    "Новая страница (двойной клик по вкладке — переименовать)",
+                    "New page (double-click tab to rename)",
+                ))
                 .clicked()
             {
                 add_page = true;
@@ -1500,7 +1582,7 @@ impl MonobarApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Удалить лист")
+                                RichText::new(lang.pick("Удалить лист", "Delete page"))
                                     .font(FontId::new(11.0, FontFamily::Proportional))
                                     .color(TEXT_MUTED),
                             )
@@ -1522,7 +1604,7 @@ impl MonobarApp {
                 let n = d.notes.len() + 1;
                 d.notes.push(NotePage {
                     id,
-                    title: format!("Заметка {}", n),
+                    title: format!("{} {}", lang.pick("Заметка", "Note"), n),
                     content: String::new(),
                     updated_at: Local::now(),
                 });
@@ -1585,9 +1667,10 @@ impl MonobarApp {
                                             .desired_rows(20)
                                             .font(FontId::new(13.0, FontFamily::Monospace))
                                             .hint_text(
-                                                RichText::new(
+                                                RichText::new(lang.pick(
                                                     "Быстрый черновик — пиши мысли, команды, ссылки...",
-                                                )
+                                                    "Quick scratchpad — jot down thoughts, commands, links...",
+                                                ))
                                                 .color(TEXT_MUTED),
                                             ),
                                     );
@@ -1611,8 +1694,10 @@ impl MonobarApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "{} симв. · сохраняется само",
-                                        text_buf.chars().count()
+                                        "{} {} · {}",
+                                        text_buf.chars().count(),
+                                        lang.pick("симв.", "chars"),
+                                        lang.pick("сохраняется само", "auto-saved")
                                     ))
                                     .font(FontId::new(10.5, FontFamily::Monospace))
                                     .color(TEXT_MUTED),
@@ -1621,7 +1706,7 @@ impl MonobarApp {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Копировать всё")
+                                                RichText::new(lang.pick("Копировать всё", "Copy all"))
                                                     .font(FontId::new(11.0, FontFamily::Proportional))
                                                     .color(TEXT_SECONDARY),
                                             )
@@ -1632,7 +1717,7 @@ impl MonobarApp {
                                         .clicked()
                                     {
                                         let _ = write_text_to_clipboard(&self.state, &text_buf);
-                                        self.show_toast("Заметка скопирована");
+                                        self.show_toast(lang.pick("Заметка скопирована", "Note copied"));
                                     }
                                 });
                             });
@@ -1656,7 +1741,7 @@ impl MonobarApp {
                             ui.set_min_height(avail_h - 26.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("ЗАДАЧИ")
+                                    RichText::new(lang.pick("ЗАДАЧИ", "TO-DO"))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 );
@@ -1664,7 +1749,7 @@ impl MonobarApp {
                                     if ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new("Очистить готовые")
+                                                RichText::new(lang.pick("Очистить готовые", "Clear done"))
                                                     .font(FontId::new(10.5, FontFamily::Proportional))
                                                     .color(TEXT_MUTED),
                                             )
@@ -1690,7 +1775,10 @@ impl MonobarApp {
                                 let te = ui.add(
                                     egui::TextEdit::singleline(&mut self.new_todo_text)
                                         .desired_width(todo_w - 66.0)
-                                        .hint_text(RichText::new("Новая задача...").color(TEXT_MUTED)),
+                                        .hint_text(
+                                            RichText::new(lang.pick("Новая задача...", "New task..."))
+                                                .color(TEXT_MUTED),
+                                        ),
                                 );
                                 if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                     add_todo = true;
@@ -1818,6 +1906,7 @@ impl MonobarApp {
     }
 
     fn render_timers_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let lang = self.lang();
         // Update local stopwatch tick
         let sw_dt = self.last_sw_tick.elapsed().as_millis() as u64;
         self.last_sw_tick = Instant::now();
@@ -1835,20 +1924,32 @@ impl MonobarApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("БЫСТРЫЙ СТАРТ")
+                        RichText::new(lang.pick("БЫСТРЫЙ СТАРТ", "QUICK START"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(6.0);
-                    for (secs, lbl) in [
-                        (60, "1м"),
-                        (300, "5м"),
-                        (600, "10м"),
-                        (900, "15м"),
-                        (1500, "25м"),
-                        (2700, "45м"),
-                        (3600, "1ч"),
-                    ] {
+                    let presets: [(u64, &str); 7] = match lang {
+                        Lang::Ru => [
+                            (60, "1м"),
+                            (300, "5м"),
+                            (600, "10м"),
+                            (900, "15м"),
+                            (1500, "25м"),
+                            (2700, "45м"),
+                            (3600, "1ч"),
+                        ],
+                        Lang::En => [
+                            (60, "1m"),
+                            (300, "5m"),
+                            (600, "10m"),
+                            (900, "15m"),
+                            (1500, "25m"),
+                            (2700, "45m"),
+                            (3600, "1h"),
+                        ],
+                    };
+                    for (secs, lbl) in presets {
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1862,7 +1963,10 @@ impl MonobarApp {
                             )
                             .clicked()
                         {
-                            self.start_preset_timer(secs, &format!("Таймер {}", lbl));
+                            self.start_preset_timer(
+                                secs,
+                                &format!("{} {}", lang.pick("Таймер", "Timer"), lbl),
+                            );
                         }
                     }
                 });
@@ -1873,15 +1977,18 @@ impl MonobarApp {
                         egui::TextEdit::singleline(&mut self.timer_custom_input)
                             .desired_width(ui.available_width() - 120.0)
                             .hint_text(
-                                RichText::new("Например: 12m пельмени, 1h30m стрим, 18:30 созвон")
-                                    .color(TEXT_MUTED),
+                                RichText::new(lang.pick(
+                                    "Например: 12m пельмени, 1h30m стрим, 18:30 созвон",
+                                    "Example: 12m tea, 1h30m stream, 18:30 call",
+                                ))
+                                .color(TEXT_MUTED),
                             ),
                     );
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let clicked = ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Запустить")
+                                RichText::new(lang.pick("Запустить", "Start"))
                                     .font(FontId::new(12.0, FontFamily::Proportional))
                                     .color(BG_CANVAS),
                             )
@@ -1892,11 +1999,16 @@ impl MonobarApp {
                         .clicked();
 
                     if (enter || clicked) && !self.timer_custom_input.trim().is_empty() {
-                        if let Some(parsed) = parse_timer_command(&self.timer_custom_input) {
+                        if let Some(parsed) =
+                            parse_timer_command_with_lang(&self.timer_custom_input, lang)
+                        {
                             self.start_timer(parsed);
                             self.timer_custom_input.clear();
                         } else {
-                            self.show_toast("Формат: 15m чай, 45s или 18:30");
+                            self.show_toast(lang.pick(
+                                "Формат: 15m чай, 45s или 18:30",
+                                "Format: 15m tea, 45s or 18:30",
+                            ));
                         }
                     }
                 });
@@ -1930,9 +2042,10 @@ impl MonobarApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new(
+                                RichText::new(lang.pick(
                                     "Активных таймеров нет. Можно запускать прямо из поиска (например: 15m пельмени).",
-                                )
+                                    "No active timers. Start one directly from search (e.g. 15m tea).",
+                                ))
                                 .color(TEXT_MUTED),
                             );
                         });
@@ -1958,12 +2071,17 @@ impl MonobarApp {
                                                 .color(TEXT_PRIMARY),
                                         );
                                         let sub = if t.finished {
-                                            "Время вышло!".to_string()
+                                            lang.pick("Время вышло!", "Time's up!").to_string()
                                         } else {
                                             format!(
-                                                "Всего {} · {}",
-                                                format_duration_short(t.total_secs),
-                                                if t.running { "идёт" } else { "пауза" }
+                                                "{} {} · {}",
+                                                lang.pick("Всего", "Total"),
+                                                format_duration_short(t.total_secs, lang),
+                                                if t.running {
+                                                    lang.pick("идёт", "running")
+                                                } else {
+                                                    lang.pick("пауза", "paused")
+                                                }
                                             )
                                         };
                                         ui.label(
@@ -1995,7 +2113,7 @@ impl MonobarApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("Сброс")
+                                                    RichText::new(lang.pick("Сброс", "Reset"))
                                                         .font(FontId::new(11.0, FontFamily::Proportional))
                                                         .color(TEXT_SECONDARY),
                                                 )
@@ -2011,7 +2129,7 @@ impl MonobarApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("+1м")
+                                                    RichText::new(lang.pick("+1м", "+1m"))
                                                         .font(FontId::new(11.0, FontFamily::Monospace))
                                                         .color(TEXT_SECONDARY),
                                                 )
@@ -2025,7 +2143,11 @@ impl MonobarApp {
                                         }
 
                                         if !t.finished {
-                                            let lbl = if t.running { "Пауза" } else { "Старт" };
+                                            let lbl = if t.running {
+                                                lang.pick("Пауза", "Pause")
+                                            } else {
+                                                lang.pick("Старт", "Start")
+                                            };
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -2121,7 +2243,7 @@ impl MonobarApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("СЕКУНДОМЕР")
+                        RichText::new(lang.pick("СЕКУНДОМЕР", "STOPWATCH"))
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(TEXT_MUTED),
                     );
@@ -2136,7 +2258,7 @@ impl MonobarApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Сброс")
+                                    RichText::new(lang.pick("Сброс", "Reset"))
                                         .font(FontId::new(11.5, FontFamily::Proportional))
                                         .color(TEXT_SECONDARY),
                                 )
@@ -2152,7 +2274,7 @@ impl MonobarApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Круг")
+                                    RichText::new(lang.pick("Круг", "Lap"))
                                         .font(FontId::new(11.5, FontFamily::Proportional))
                                         .color(TEXT_SECONDARY),
                                 )
@@ -2167,9 +2289,9 @@ impl MonobarApp {
                         }
 
                         let sw_lbl = if self.stopwatch.running {
-                            "Пауза"
+                            lang.pick("Пауза", "Pause")
                         } else {
-                            "Старт"
+                            lang.pick("Старт", "Start")
                         };
                         if ui
                             .add(
@@ -2233,9 +2355,52 @@ impl MonobarApp {
             .ok()
             .and_then(|r| r.as_ref().err().cloned());
 
+        let lang = settings.lang;
+        let mut lang_changed_to: Option<Lang> = None;
+
         egui::ScrollArea::vertical()
             .id_salt("settings_scroll")
             .show(ui, |ui| {
+                // Interface language section
+                Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(lang.pick("ЯЗЫК ИНТЕРФЕЙСА", "INTERFACE LANGUAGE"))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for l in Lang::ALL {
+                                let active = settings.lang == l;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(l.display_name())
+                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    settings.lang = l;
+                                    changed = true;
+                                    lang_changed_to = Some(l);
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
                 // Global hotkey section
                 Frame::none()
                     .fill(BG_CARD)
@@ -2245,9 +2410,12 @@ impl MonobarApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ГЛОБАЛЬНАЯ КЛАВИША ВЫЗОВА")
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "ГЛОБАЛЬНАЯ КЛАВИША ВЫЗОВА",
+                                "GLOBAL HOTKEY",
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2293,7 +2461,7 @@ impl MonobarApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ПОВЕДЕНИЕ")
+                            RichText::new(lang.pick("ПОВЕДЕНИЕ", "BEHAVIOR"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
@@ -2302,7 +2470,10 @@ impl MonobarApp {
                         if ui
                             .checkbox(
                                 &mut settings.auto_paste,
-                                "Авто-вставка (Ctrl+V) в прошлое окно по Enter / двойному клику",
+                                lang.pick(
+                                    "Авто-вставка (Ctrl+V) в прошлое окно по Enter / двойному клику",
+                                    "Auto-paste (Ctrl+V) into previous window on Enter / double-click",
+                                ),
                             )
                             .changed()
                         {
@@ -2311,7 +2482,10 @@ impl MonobarApp {
                         if ui
                             .checkbox(
                                 &mut settings.auto_hide_on_blur,
-                                "Скрывать окно при клике мимо (кроме режима PIN)",
+                                lang.pick(
+                                    "Скрывать окно при клике мимо (кроме режима PIN)",
+                                    "Hide window when clicking outside (unless pinned)",
+                                ),
                             )
                             .changed()
                         {
@@ -2320,7 +2494,10 @@ impl MonobarApp {
                         if ui
                             .checkbox(
                                 &mut settings.capture_images,
-                                "Сохранять скриншоты и изображения из буфера",
+                                lang.pick(
+                                    "Сохранять скриншоты и изображения из буфера",
+                                    "Capture screenshots and images from clipboard",
+                                ),
                             )
                             .changed()
                         {
@@ -2329,7 +2506,10 @@ impl MonobarApp {
                         if ui
                             .checkbox(
                                 &mut settings.sound_on_timer,
-                                "Звуковой сигнал по окончании таймера",
+                                lang.pick(
+                                    "Звуковой сигнал по окончании таймера",
+                                    "Play chime when a timer finishes",
+                                ),
                             )
                             .changed()
                         {
@@ -2339,15 +2519,18 @@ impl MonobarApp {
                             if ui
                                 .checkbox(
                                     &mut self.autostart_cached,
-                                    "Запускать вместе с Windows (свёрнутым в трей)",
+                                    lang.pick(
+                                        "Запускать вместе с Windows (свёрнутым в трей)",
+                                        "Launch with Windows (minimized to tray)",
+                                    ),
                                 )
                                 .changed()
                             {
                                 match set_autostart(self.autostart_cached) {
                                     Ok(()) => self.show_toast(if self.autostart_cached {
-                                        "Автозапуск включён"
+                                        lang.pick("Автозапуск включён", "Autostart enabled")
                                     } else {
-                                        "Автозапуск отключён"
+                                        lang.pick("Автозапуск отключён", "Autostart disabled")
                                     }),
                                     Err(e) => {
                                         self.autostart_cached = is_autostart_enabled();
@@ -2359,7 +2542,7 @@ impl MonobarApp {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Тест звука")
+                                            RichText::new(lang.pick("Тест звука", "Test sound"))
                                                 .font(FontId::new(11.0, FontFamily::Proportional))
                                                 .color(TEXT_SECONDARY),
                                         )
@@ -2377,8 +2560,11 @@ impl MonobarApp {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Лимит истории буфера:")
-                                    .color(TEXT_SECONDARY),
+                                RichText::new(lang.pick(
+                                    "Лимит истории буфера:",
+                                    "Clipboard history limit:",
+                                ))
+                                .color(TEXT_SECONDARY),
                             );
                             for lim in [100usize, 200, 500] {
                                 let active = settings.max_history == lim;
@@ -2413,15 +2599,21 @@ impl MonobarApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ПРИВАТНОСТЬ И ДАННЫЕ")
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "ПРИВАТНОСТЬ И ДАННЫЕ",
+                                "PRIVACY & DATA",
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Игнорировать копирования из процессов:")
-                                .font(FontId::new(12.0, FontFamily::Proportional))
-                                .color(TEXT_SECONDARY),
+                            RichText::new(lang.pick(
+                                "Игнорировать копирования из процессов:",
+                                "Ignore clipboard copies from processes:",
+                            ))
+                            .font(FontId::new(12.0, FontFamily::Proportional))
+                            .color(TEXT_SECONDARY),
                         );
                         ui.add_space(4.0);
 
@@ -2471,7 +2663,8 @@ impl MonobarApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Добавить").color(TEXT_PRIMARY),
+                                        RichText::new(lang.pick("Добавить", "Add"))
+                                            .color(TEXT_PRIMARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2493,8 +2686,11 @@ impl MonobarApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Открыть папку данных")
-                                            .color(TEXT_PRIMARY),
+                                        RichText::new(lang.pick(
+                                            "Открыть папку данных",
+                                            "Open data folder",
+                                        ))
+                                        .color(TEXT_PRIMARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2510,8 +2706,11 @@ impl MonobarApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Очистить незакреплённый буфер")
-                                            .color(TEXT_SECONDARY),
+                                        RichText::new(lang.pick(
+                                            "Очистить незакреплённый буфер",
+                                            "Clear unpinned history",
+                                        ))
+                                        .color(TEXT_SECONDARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -2524,7 +2723,10 @@ impl MonobarApp {
                                     self.state.mark_dirty();
                                 }
                                 self.image_cache.clear();
-                                self.show_toast("Незакреплённая история очищена");
+                                self.show_toast(lang.pick(
+                                    "Незакреплённая история очищена",
+                                    "Unpinned history cleared",
+                                ));
                             }
                         });
                     });
@@ -2535,6 +2737,12 @@ impl MonobarApp {
                 d.settings = settings;
                 d.prune_history();
                 self.state.mark_dirty();
+            }
+            if let Some(new_lang) = lang_changed_to {
+                if let Some(ref tray) = self.tray {
+                    tray.set_lang(new_lang);
+                }
+                self.last_tooltip_update = Instant::now() - Duration::from_secs(20);
             }
             if reload_hotkey {
                 self.state.reload_hotkey();

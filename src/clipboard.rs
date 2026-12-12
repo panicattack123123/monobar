@@ -26,6 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CLIPBOARDUPDATE, WM_HOTKEY, WNDCLASSW,
 };
 
+use crate::i18n::Lang;
 use crate::model::{classify_text, BarData, ClipContent, HotkeyPreset};
 use crate::win_api::{
     get_foreground_hwnd, get_foreground_info, hide_hwnd, is_window_visible,
@@ -231,21 +232,29 @@ pub fn spawn_daemon(shared: Arc<SharedState>, egui_ctx: egui::Context) {
 
 unsafe fn register_current_hotkey(hwnd: HWND, shared: &SharedState) {
     let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
-    let preset = shared
+    let (preset, lang) = shared
         .data
         .lock()
-        .map(|d| d.settings.hotkey)
-        .unwrap_or(HotkeyPreset::AltSpace);
+        .map(|d| (d.settings.hotkey, d.settings.lang))
+        .unwrap_or((HotkeyPreset::AltSpace, Lang::default()));
     let (mods, vk) = preset.win32_mods_vk();
     let ok = RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) != 0;
     if let Ok(mut st) = shared.hotkey_status.lock() {
         if ok {
             *st = Ok(preset);
         } else {
-            *st = Err(format!(
-                "Хоткей {} занят другой программой — выбери другой в Настройках",
-                preset.label()
-            ));
+            let msg = if lang == Lang::Ru {
+                format!(
+                    "Хоткей {} занят другой программой — выбери другой в Настройках",
+                    preset.label()
+                )
+            } else {
+                format!(
+                    "Hotkey {} is used by another app — pick another in Settings",
+                    preset.label()
+                )
+            };
+            *st = Err(msg);
         }
     }
 }
@@ -665,19 +674,31 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn shared_lang(shared: &SharedState) -> Lang {
+    shared
+        .data
+        .lock()
+        .map(|d| d.settings.lang)
+        .unwrap_or_default()
+}
+
 pub fn write_text_to_clipboard(shared: &SharedState, text: &str) -> Result<(), String> {
     shared.suppress_clipboard_for(Duration::from_millis(600));
+    let lang = shared_lang(shared);
     let wide = to_wide(text);
     let byte_len = wide.len() * 2;
-    write_raw_to_clipboard(CF_UNICODETEXT, unsafe {
-        std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len)
-    })
+    write_raw_to_clipboard(
+        CF_UNICODETEXT,
+        unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len) },
+        lang,
+    )
 }
 
 pub fn write_image_png_to_clipboard(shared: &SharedState, png_path: &Path) -> Result<(), String> {
     shared.suppress_clipboard_for(Duration::from_millis(600));
-    let (w, h, rgba) =
-        decode_png_to_rgba(png_path).ok_or_else(|| "Не удалось прочитать PNG".to_string())?;
+    let lang = shared_lang(shared);
+    let (w, h, rgba) = decode_png_to_rgba(png_path)
+        .ok_or_else(|| lang.pick("Не удалось прочитать PNG", "Failed to decode PNG").to_string())?;
 
     let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
     let row_bytes = (w as usize) * 4;
@@ -714,11 +735,12 @@ pub fn write_image_png_to_clipboard(shared: &SharedState, png_path: &Path) -> Re
         }
     }
 
-    write_raw_to_clipboard(CF_DIB, &dib)
+    write_raw_to_clipboard(CF_DIB, &dib, lang)
 }
 
 pub fn write_files_to_clipboard(shared: &SharedState, paths: &[String]) -> Result<(), String> {
     shared.suppress_clipboard_for(Duration::from_millis(600));
+    let lang = shared_lang(shared);
     let dropfiles_size = std::mem::size_of::<DROPFILES>();
     let mut utf16_paths: Vec<u16> = Vec::new();
     for p in paths {
@@ -745,12 +767,14 @@ pub fn write_files_to_clipboard(shared: &SharedState, paths: &[String]) -> Resul
         );
     }
 
-    write_raw_to_clipboard(CF_HDROP, &buf)
+    write_raw_to_clipboard(CF_HDROP, &buf, lang)
 }
 
-fn write_raw_to_clipboard(format: u32, data: &[u8]) -> Result<(), String> {
+fn write_raw_to_clipboard(format: u32, data: &[u8], lang: Lang) -> Result<(), String> {
     if !try_open_clipboard() {
-        return Err("Буфер обмена занят другим окном".to_string());
+        return Err(lang
+            .pick("Буфер обмена занят другим окном", "Clipboard is locked by another window")
+            .to_string());
     }
 
     unsafe {

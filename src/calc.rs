@@ -1,10 +1,17 @@
+use crate::i18n::Lang;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalcResult {
     pub formatted: String,
     pub detail: String,
 }
 
+#[allow(dead_code)]
 pub fn evaluate(input: &str) -> Option<CalcResult> {
+    evaluate_with_lang(input, Lang::En)
+}
+
+pub fn evaluate_with_lang(input: &str, lang: Lang) -> Option<CalcResult> {
     let trimmed = input.trim();
     if trimmed.is_empty() || trimmed.len() > 200 {
         return None;
@@ -21,7 +28,7 @@ pub fn evaluate(input: &str) -> Option<CalcResult> {
     }
 
     // 3. Check percentage queries: "15% of 2400", "15% от 2400", "2400 - 15%", "2400 + 20%"
-    if let Some(res) = try_percentage(trimmed) {
+    if let Some(res) = try_percentage(trimmed, lang) {
         return Some(res);
     }
 
@@ -118,7 +125,7 @@ fn try_base_conversion(input: &str) -> Option<CalcResult> {
     }
 }
 
-fn try_percentage(input: &str) -> Option<CalcResult> {
+fn try_percentage(input: &str, lang: Lang) -> Option<CalcResult> {
     let lower = input.to_ascii_lowercase().replace(',', ".");
 
     // "15% of 2400" / "15% от 2400"
@@ -133,9 +140,14 @@ fn try_percentage(input: &str) -> Option<CalcResult> {
                 return None;
             }
             let formatted = format_number(res);
+            let detail = if lang == Lang::Ru {
+                format!("{}% от {} = {}", format_number(p), format_number(base), formatted)
+            } else {
+                format!("{}% of {} = {}", format_number(p), format_number(base), formatted)
+            };
             return Some(CalcResult {
                 formatted: formatted.clone(),
-                detail: format!("{}% от {} = {}", format_number(p), format_number(base), formatted),
+                detail,
             });
         }
     }
