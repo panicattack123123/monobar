@@ -2,6 +2,8 @@
 
 Minimalist monochrome quick-bar for Windows — clipboard history, instant calculator, scratchpad notes, and timers.
 
+![monobar screenshot](assets/screenshot.png)
+
 ## Features
 
 - **Clipboard History**: Automatically captures text (with smart detection for plain text, URLs/domains, HEX/RGBA colors with HSL preview, and code snippets), images (stored as PNG with hash deduplication), and copied file paths. Supports pinning, category filters (`All`, `Pinned`, `Text`, `Links`, `Images`, `Files`), instant search, optional auto-paste into the previously active window, and password-manager exclusions (`keepass.exe`, `keepassxc.exe`, `bitwarden.exe`, `1password.exe`, `lastpass.exe`).
