@@ -10,7 +10,7 @@ Minimalist monochrome quick-bar for Windows — clipboard history, instant calcu
 - **Inline Calculator & Converter**: Live evaluation directly in the search bar — arithmetic expressions, percentage queries (`15% of 2400`, `2400 - 15%`), base conversions (`0xff`, `0b1010`, `255 to hex/bin/dec`), and unit conversions (length, weight, temperature, data size, time).
 - **Scratchpad Notes & To-Do List**: Multi-page notes with inline page renaming alongside a built-in checklist.
 - **Timers & Stopwatch**: Natural-language countdown parsing (e.g. `15m tea`, `1h30m`, `18:30 call`), chime audio notification, and a stopwatch with lap tracking.
-- **Native Windows UX**: Borderless monochrome glass UI (`eframe`/`egui` + DWM styling), configurable global hotkey (`Alt+Space` default, plus presets for `Alt+V`, `Ctrl+Shift+V`, `Ctrl+Alt+V`, `Win+Shift+V`), opens on the cursor monitor, auto-hides on blur, single-instance guard, system tray integration, `--minimized` launch flag, and Windows autostart toggle.
+- **Native Windows UX**: Borderless monochrome glass UI (`eframe`/`egui` + DWM styling), bilingual English/Russian UI (live switcher + tray menu), configurable global hotkey (`Alt+Space` default, plus presets for `Alt+V`, `Ctrl+Shift+V`, `Ctrl+Alt+V`, `Win+Shift+V`), opens on the cursor monitor, auto-hides on blur, single-instance guard, system tray integration, `--minimized` launch flag, and Windows autostart toggle.
 
 ## Download
 
@@ -36,7 +36,7 @@ The compiled binary will be at `target/release/monobar.exe`.
 ## Notes
 
 - Designed for Windows 10/11.
-- Current in-app UI labels are in Russian.
+- Supports English and Russian UI (auto-detected from Windows language on first launch, with instant switching in Settings).
 
 ## mono suite
 
