@@ -1541,12 +1541,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mono-core"
+version = "0.1.0"
+source = "git+https://github.com/panicattack123123/mono-core.git#aa3eadcbf1403e45fdd2531ef9983dca918dc157"
+dependencies = [
+ "egui",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "monobar"
 version = "0.3.0"
 dependencies = [
  "chrono",
  "eframe",
  "egui",
+ "mono-core",
  "png 0.17.16",
  "raw-window-handle",
  "serde",

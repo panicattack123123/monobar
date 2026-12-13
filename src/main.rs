@@ -7,7 +7,6 @@ mod model;
 mod timer;
 mod tray;
 mod ui;
-mod updater;
 mod win_api;
 
 use std::sync::Arc;
