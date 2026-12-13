@@ -7,6 +7,7 @@ mod model;
 mod timer;
 mod tray;
 mod ui;
+mod updater;
 mod win_api;
 
 use std::sync::Arc;
@@ -42,7 +43,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([680.0, 460.0])
             .with_decorations(false)
             .with_transparent(false)
-            .with_visible(!start_minimized),
+            .with_visible(false),
         ..Default::default()
     };
 

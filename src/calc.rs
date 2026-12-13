@@ -74,7 +74,7 @@ pub fn evaluate_with_lang(input: &str, lang: Lang) -> Option<CalcResult> {
 }
 
 fn try_base_conversion(input: &str) -> Option<CalcResult> {
-    let lower = input.to_ascii_lowercase();
+    let lower = input.to_lowercase();
     let (lhs, target) = split_conversion_arrow(&lower)?;
     let target = target.trim();
 
@@ -126,7 +126,7 @@ fn try_base_conversion(input: &str) -> Option<CalcResult> {
 }
 
 fn try_percentage(input: &str, lang: Lang) -> Option<CalcResult> {
-    let lower = input.to_ascii_lowercase().replace(',', ".");
+    let lower = input.to_lowercase().replace(',', ".");
 
     // "15% of 2400" / "15% от 2400"
     for kw in ["% of ", "% от "] {
@@ -242,7 +242,7 @@ enum TimeUnit {
 }
 
 fn parse_unit(u: &str) -> Option<(UnitKind, &'static str)> {
-    match u.trim().to_ascii_lowercase().as_str() {
+    match u.trim().to_lowercase().as_str() {
         "mm" | "мм" => Some((UnitKind::Length(LengthUnit::Mm), "mm")),
         "cm" | "см" => Some((UnitKind::Length(LengthUnit::Cm), "cm")),
         "m" | "м" => Some((UnitKind::Length(LengthUnit::M), "m")),
@@ -287,7 +287,7 @@ fn split_conversion_arrow(lower: &str) -> Option<(&str, &str)> {
 }
 
 fn try_unit_conversion(input: &str) -> Option<CalcResult> {
-    let lower = input.to_ascii_lowercase();
+    let lower = input.to_lowercase();
     let (lhs, rhs) = split_conversion_arrow(&lower)?;
     let (to_unit, to_label) = parse_unit(rhs)?;
 
@@ -428,7 +428,7 @@ fn normalize_expression(s: &str) -> String {
         let c = chars[i];
         match c {
             ',' => out.push('.'),
-            '×' | 'х' => out.push('*'),
+            '×' | 'х' | 'Х' => out.push('*'),
             '÷' => out.push('/'),
             '−' => out.push('-'),
             ' ' | '\u{00A0}' | '_' => {
@@ -710,6 +710,14 @@ pub fn format_number(val: f64) -> String {
     if val.abs() < 1e-12 {
         return "0".to_string();
     }
+    if val.abs() >= 1e15 {
+        let s = format!("{:.6e}", val);
+        if let Some((mantissa, exp)) = s.split_once('e') {
+            let m = mantissa.trim_end_matches('0').trim_end_matches('.');
+            return format!("{}e{}", m, exp);
+        }
+        return s;
+    }
     // Round tiny IEEE-754 drift (like 0.1 + 0.2 = 0.30000000000000004)
     let rounded = (val * 1e10).round() / 1e10;
     if (rounded.fract()).abs() < 1e-10 && rounded.abs() < 1e15 {
@@ -717,7 +725,11 @@ pub fn format_number(val: f64) -> String {
     }
     let s = format!("{:.8}", rounded);
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_string()
+    if trimmed == "-0" || trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[cfg(test)]

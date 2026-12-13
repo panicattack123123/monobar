@@ -155,6 +155,10 @@ pub struct BarSettings {
     pub ignored_apps: BTreeSet<String>,
     #[serde(default)]
     pub lang: Lang,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_tag: String,
 }
 
 impl Default for BarSettings {
@@ -168,6 +172,8 @@ impl Default for BarSettings {
             max_history: 200,
             ignored_apps: default_ignored_apps(),
             lang: Lang::default(),
+            check_updates: true,
+            skipped_update_tag: String::new(),
         }
     }
 }
@@ -185,6 +191,8 @@ pub struct BarData {
     pub timers: Vec<TimerEntry>,
     #[serde(default)]
     pub settings: BarSettings,
+    #[serde(skip)]
+    pub loaded_unreadable: bool,
 }
 
 impl Default for BarData {
@@ -203,6 +211,7 @@ impl Default for BarData {
             todos: Vec::new(),
             timers: Vec::new(),
             settings,
+            loaded_unreadable: false,
         }
     }
 }
@@ -225,24 +234,31 @@ impl BarData {
 
     pub fn load() -> Self {
         let path = Self::data_file();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut parsed) = serde_json::from_str::<BarData>(&raw) {
-                if parsed.notes.is_empty() {
-                    let id = parsed.alloc_id();
-                    let title = parsed
-                        .settings
-                        .lang
-                        .pick("Черновик", "Scratchpad")
-                        .to_string();
-                    parsed.notes.push(NotePage {
-                        id,
-                        title,
-                        content: String::new(),
-                        updated_at: Local::now(),
-                    });
+        if path.exists() {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                if let Ok(mut parsed) = serde_json::from_str::<BarData>(clean) {
+                    if parsed.notes.is_empty() {
+                        let id = parsed.alloc_id();
+                        let title = parsed
+                            .settings
+                            .lang
+                            .pick("Черновик", "Scratchpad")
+                            .to_string();
+                        parsed.notes.push(NotePage {
+                            id,
+                            title,
+                            content: String::new(),
+                            updated_at: Local::now(),
+                        });
+                    }
+                    return parsed;
                 }
-                return parsed;
             }
+            // Do not overwrite an existing unreadable/locked/corrupt data file
+            let mut def = Self::default();
+            def.loaded_unreadable = true;
+            return def;
         }
         Self::default()
     }
@@ -251,13 +267,13 @@ impl BarData {
         let dir = Self::data_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let target = Self::data_file();
+        if self.loaded_unreadable && target.exists() {
+            return Err("Refusing to overwrite unreadable existing data.json".to_string());
+        }
         let tmp = dir.join("data.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
-        fs::rename(&tmp, &target).map_err(|e| e.to_string())
+        crate::win_api::replace_file_atomic(&tmp, &target)
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -529,7 +545,7 @@ pub fn format_bytes(bytes: u64) -> String {
 pub fn format_relative_time(dt: DateTime<Local>, lang: Lang) -> String {
     let now = Local::now();
     let secs = (now - dt).num_seconds().max(0);
-    if secs < 45 {
+    if secs < 60 {
         lang.pick("только что", "just now").to_string()
     } else if secs < 3600 {
         if lang == Lang::Ru {

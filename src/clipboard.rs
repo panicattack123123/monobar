@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
@@ -29,8 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::i18n::Lang;
 use crate::model::{classify_text, BarData, ClipContent, HotkeyPreset};
 use crate::win_api::{
-    get_foreground_hwnd, get_foreground_info, hide_hwnd, is_window_visible,
-    show_hwnd_on_cursor_monitor, to_wide,
+    get_foreground_hwnd, get_foreground_info, hide_hwnd, is_external_paste_target,
+    is_window_visible, replace_file_atomic, to_wide, wake_hidden_hwnd,
 };
 
 const CF_DIB: u32 = 8;
@@ -85,6 +85,7 @@ impl SharedState {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
+    #[allow(dead_code)]
     pub fn save_now(&self) {
         if let Ok(d) = self.data.lock() {
             let _ = d.save();
@@ -95,7 +96,7 @@ impl SharedState {
     pub fn save_if_dirty(&self) {
         if self.dirty.swap(false, Ordering::Relaxed) {
             if let Ok(d) = self.data.lock() {
-                if d.save().is_err() {
+                if d.save().is_err() && !d.loaded_unreadable {
                     self.dirty.store(true, Ordering::Relaxed);
                 }
             }
@@ -276,15 +277,14 @@ unsafe extern "system" fn daemon_wnd_proc(
                     dctx.shared.visible.store(false, Ordering::Relaxed);
                     hide_hwnd(main_hwnd);
                 } else {
-                    if fg != 0 && fg != main_hwnd {
+                    if is_external_paste_target(fg, main_hwnd) {
                         dctx.shared.last_external_hwnd.store(fg, Ordering::Relaxed);
                     }
+                    dctx.shared.push_event(UiEvent::TogglePopup);
                     dctx.shared.visible.store(true, Ordering::Relaxed);
-                    let pinned = dctx.shared.pinned.load(Ordering::Relaxed);
-                    show_hwnd_on_cursor_monitor(main_hwnd, pinned);
+                    wake_hidden_hwnd(main_hwnd);
+                    dctx.egui_ctx.request_repaint();
                 }
-                dctx.shared.push_event(UiEvent::TogglePopup);
-                dctx.egui_ctx.request_repaint();
                 return 0;
             }
             WM_CLIPBOARDUPDATE => {
@@ -293,7 +293,9 @@ unsafe extern "system" fn daemon_wnd_proc(
             }
             WM_APP_RELOAD_HOTKEY => {
                 register_current_hotkey(hwnd, &dctx.shared);
-                dctx.egui_ctx.request_repaint();
+                if dctx.shared.visible.load(Ordering::Relaxed) {
+                    dctx.egui_ctx.request_repaint();
+                }
                 return 0;
             }
             WM_APP_SHUTDOWN => {
@@ -411,7 +413,7 @@ fn handle_clipboard_update(dctx: &DaemonCtx) {
                     let img_dir = BarData::images_dir();
                     let _ = fs::create_dir_all(&img_dir);
                     let dest = img_dir.join(&fname);
-                    let _ = fs::rename(&temp_raw_marker, &dest);
+                    let _ = replace_file_atomic(Path::new(&temp_raw_marker), &dest);
                     let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                     ClipContent::Image {
                         filename: fname,
@@ -428,7 +430,9 @@ fn handle_clipboard_update(dctx: &DaemonCtx) {
         data.add_clip(final_content, source_app);
         dctx.shared.mark_dirty();
         dctx.shared.push_event(UiEvent::NewClipAdded);
-        dctx.egui_ctx.request_repaint();
+        if dctx.shared.visible.load(Ordering::Relaxed) {
+            dctx.egui_ctx.request_repaint();
+        }
     }
 }
 
@@ -535,6 +539,23 @@ unsafe fn read_dib_from_open_clipboard() -> Option<ClipContent> {
     })
 }
 
+fn extract_masked_channel(px: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted_mask = mask >> shift;
+    if shifted_mask == 0 {
+        return 0;
+    }
+    let val = (px & mask) >> shift;
+    if shifted_mask == 0xFF {
+        val as u8
+    } else {
+        ((val as u64 * 255 + (shifted_mask as u64 / 2)) / shifted_mask as u64) as u8
+    }
+}
+
 fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if bytes.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
         return None;
@@ -546,11 +567,11 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
     let w = hdr.biWidth;
     let h_signed = hdr.biHeight;
-    if w <= 0 || h_signed == 0 || w > 8192 || h_signed.abs() > 8192 {
+    let height = h_signed.unsigned_abs();
+    if w <= 0 || height == 0 || w > 8192 || height > 8192 {
         return None;
     }
     let width = w as u32;
-    let height = h_signed.unsigned_abs();
     let top_down = h_signed < 0;
     let bpp = hdr.biBitCount;
 
@@ -560,27 +581,55 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if hdr.biCompression != BI_RGB && hdr.biCompression != BI_BITFIELDS {
         return None;
     }
+    if hdr.biCompression == BI_BITFIELDS && bpp != 32 {
+        return None;
+    }
 
-    // BI_BITFIELDS on 40-byte BITMAPINFOHEADER stores 3x u32 masks immediately after header
+    // BI_BITFIELDS on 40-byte BITMAPINFOHEADER stores 3x u32 masks immediately after header;
+    // BITMAPV2/V3/V4/V5 headers (>= 52 bytes) embed the channel masks starting at byte offset 40.
     let extra_masks = if hdr.biCompression == BI_BITFIELDS && header_size == 40 {
         12
     } else {
         0
     };
-    let pixel_offset = header_size + extra_masks;
+    let bitfield_masks: Option<(u32, u32, u32, u32)> = if hdr.biCompression == BI_BITFIELDS {
+        if bytes.len() < 52 {
+            return None;
+        }
+        let r_mask = u32::from_le_bytes(bytes[40..44].try_into().ok()?);
+        let g_mask = u32::from_le_bytes(bytes[44..48].try_into().ok()?);
+        let b_mask = u32::from_le_bytes(bytes[48..52].try_into().ok()?);
+        if r_mask == 0 && g_mask == 0 && b_mask == 0 {
+            return None;
+        }
+        let a_mask = if header_size >= 56 && bytes.len() >= 56 {
+            u32::from_le_bytes(bytes[52..56].try_into().ok()?)
+        } else {
+            !(r_mask | g_mask | b_mask)
+        };
+        Some((r_mask, g_mask, b_mask, a_mask))
+    } else {
+        None
+    };
+
+    let palette_bytes = (hdr.biClrUsed as usize).checked_mul(4)?;
+    let pixel_offset = header_size
+        .checked_add(extra_masks)?
+        .checked_add(palette_bytes)?;
     if pixel_offset >= bytes.len() {
         return None;
     }
 
     let stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
     let needed = stride.checked_mul(height as usize)?;
-    if bytes.len() < pixel_offset + needed {
+    if bytes.len() < pixel_offset.checked_add(needed)? {
         return None;
     }
 
     let src = &bytes[pixel_offset..];
     let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
     let mut any_non_zero_alpha = false;
+    let explicit_no_alpha = matches!(bitfield_masks, Some((_, _, _, 0)));
 
     for y in 0..height as usize {
         let src_y = if top_down { y } else { (height as usize) - 1 - y };
@@ -589,14 +638,30 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
             let dst_idx = (y * (width as usize) + x) * 4;
             if bpp == 32 {
                 let s = x * 4;
-                rgba[dst_idx] = row[s + 2];
-                rgba[dst_idx + 1] = row[s + 1];
-                rgba[dst_idx + 2] = row[s];
-                let a = row[s + 3];
-                if a != 0 {
-                    any_non_zero_alpha = true;
+                if let Some((r_mask, g_mask, b_mask, a_mask)) = bitfield_masks {
+                    let px = u32::from_le_bytes([row[s], row[s + 1], row[s + 2], row[s + 3]]);
+                    rgba[dst_idx] = extract_masked_channel(px, r_mask);
+                    rgba[dst_idx + 1] = extract_masked_channel(px, g_mask);
+                    rgba[dst_idx + 2] = extract_masked_channel(px, b_mask);
+                    let a = if a_mask != 0 {
+                        extract_masked_channel(px, a_mask)
+                    } else {
+                        255
+                    };
+                    if a != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    rgba[dst_idx + 3] = a;
+                } else {
+                    rgba[dst_idx] = row[s + 2];
+                    rgba[dst_idx + 1] = row[s + 1];
+                    rgba[dst_idx + 2] = row[s];
+                    let a = row[s + 3];
+                    if a != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    rgba[dst_idx + 3] = a;
                 }
-                rgba[dst_idx + 3] = a;
             } else {
                 let s = x * 3;
                 rgba[dst_idx] = row[s + 2];
@@ -609,7 +674,7 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     // Many Windows apps put 0 in the 4th byte of 32bpp DIBs (BGRX); treat all-zero alpha as opaque
-    if bpp == 32 && !any_non_zero_alpha {
+    if bpp == 32 && !explicit_no_alpha && !any_non_zero_alpha {
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 255;
         }
@@ -683,11 +748,11 @@ fn shared_lang(shared: &SharedState) -> Lang {
 }
 
 pub fn write_text_to_clipboard(shared: &SharedState, text: &str) -> Result<(), String> {
-    shared.suppress_clipboard_for(Duration::from_millis(600));
     let lang = shared_lang(shared);
     let wide = to_wide(text);
     let byte_len = wide.len() * 2;
     write_raw_to_clipboard(
+        shared,
         CF_UNICODETEXT,
         unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, byte_len) },
         lang,
@@ -695,7 +760,6 @@ pub fn write_text_to_clipboard(shared: &SharedState, text: &str) -> Result<(), S
 }
 
 pub fn write_image_png_to_clipboard(shared: &SharedState, png_path: &Path) -> Result<(), String> {
-    shared.suppress_clipboard_for(Duration::from_millis(600));
     let lang = shared_lang(shared);
     let (w, h, rgba) = decode_png_to_rgba(png_path)
         .ok_or_else(|| lang.pick("Не удалось прочитать PNG", "Failed to decode PNG").to_string())?;
@@ -735,11 +799,10 @@ pub fn write_image_png_to_clipboard(shared: &SharedState, png_path: &Path) -> Re
         }
     }
 
-    write_raw_to_clipboard(CF_DIB, &dib, lang)
+    write_raw_to_clipboard(shared, CF_DIB, &dib, lang)
 }
 
 pub fn write_files_to_clipboard(shared: &SharedState, paths: &[String]) -> Result<(), String> {
-    shared.suppress_clipboard_for(Duration::from_millis(600));
     let lang = shared_lang(shared);
     let dropfiles_size = std::mem::size_of::<DROPFILES>();
     let mut utf16_paths: Vec<u16> = Vec::new();
@@ -767,15 +830,23 @@ pub fn write_files_to_clipboard(shared: &SharedState, paths: &[String]) -> Resul
         );
     }
 
-    write_raw_to_clipboard(CF_HDROP, &buf, lang)
+    write_raw_to_clipboard(shared, CF_HDROP, &buf, lang)
 }
 
-fn write_raw_to_clipboard(format: u32, data: &[u8], lang: Lang) -> Result<(), String> {
+fn write_raw_to_clipboard(
+    shared: &SharedState,
+    format: u32,
+    data: &[u8],
+    lang: Lang,
+) -> Result<(), String> {
     if !try_open_clipboard() {
         return Err(lang
             .pick("Буфер обмена занят другим окном", "Clipboard is locked by another window")
             .to_string());
     }
+
+    // Suppress clipboard listener right before writing (after PNG decode / buffer prep)
+    shared.suppress_clipboard_for(Duration::from_millis(600));
 
     unsafe {
         let _ = EmptyClipboard();
@@ -786,6 +857,7 @@ fn write_raw_to_clipboard(format: u32, data: &[u8], lang: Lang) -> Result<(), St
         }
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return Err("GlobalLock failed".to_string());
         }
@@ -793,9 +865,11 @@ fn write_raw_to_clipboard(format: u32, data: &[u8], lang: Lang) -> Result<(), St
         GlobalUnlock(hmem);
 
         if SetClipboardData(format, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
             CloseClipboard();
             return Err("SetClipboardData failed".to_string());
         }
+        shared.suppress_clipboard_for(Duration::from_millis(600));
         CloseClipboard();
     }
     Ok(())

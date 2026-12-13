@@ -3,31 +3,39 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, POINT, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, HANDLE, HWND, POINT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    RDW_ALLCHILDREN, RDW_FRAME, RDW_INTERNALPAINT, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, CreateEventW, CreateMutexW, GetCurrentThreadId, GetThreadTimes, OpenEventW,
+    OpenProcess, OpenThread, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_MENU, VK_SHIFT,
+    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST,
-    HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    BringWindowToTop, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
+    SW_SHOW,
 };
+
+const WM_PAINT_MSG: u32 = 0x000F;
 
 #[derive(Debug, Clone)]
 pub struct ForegroundInfo {
@@ -104,7 +112,57 @@ pub fn is_window_visible(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
     }
-    unsafe { IsWindowVisible(hwnd as HWND) != 0 }
+    unsafe { IsWindowVisible(hwnd as HWND) != 0 && IsIconic(hwnd as HWND) == 0 }
+}
+
+/// Returns true if `hwnd` is a real external application window suitable for auto-paste
+/// (filters out our own window, Windows taskbar/tray, and desktop shell windows).
+pub fn is_external_paste_target(hwnd: isize, self_hwnd: isize) -> bool {
+    if hwnd == 0 || hwnd == self_hwnd {
+        return false;
+    }
+    unsafe {
+        let h = hwnd as HWND;
+        if IsWindow(h) == 0 {
+            return false;
+        }
+        let mut cls = [0u16; 128];
+        let len = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            if matches!(
+                name.as_str(),
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "NotifyIconOverflowWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "Progman"
+                    | "WorkerW"
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Atomically replaces `dst` with `src` using `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
+/// without deleting `dst` beforehand, falling back to `std::fs::rename` if needed.
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        std::fs::rename(src, dst).map_err(|e| e.to_string())
+    }
 }
 
 pub fn get_foreground_info() -> Option<ForegroundInfo> {
@@ -145,9 +203,26 @@ pub fn get_foreground_info() -> Option<ForegroundInfo> {
     }
 }
 
-/// Shows and centers the window horizontally on the monitor under the cursor (~16% from top)
-/// and brings it reliably to foreground.
-pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
+/// Moves a hidden window offscreen so eframe's unavoidable Frame-0 `set_visible(true)` never flashes.
+pub fn park_hwnd_offscreen(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd as HWND,
+            std::ptr::null_mut(),
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Centers the window horizontally on the cursor monitor (~14% from top) without revealing it.
+pub fn position_hwnd_on_cursor_monitor(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
@@ -179,8 +254,13 @@ pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
             let work_h = (work.bottom - work.top).max(1);
             let x = work.left + ((work_w - win_w) / 2).max(0);
             let y_ideal = work.top + (work_h as f32 * 0.14) as i32;
-            let y_max = (work.bottom - win_h - 16).max(work.top);
-            let y = y_ideal.clamp(work.top + 12, y_max);
+            let y_min = work.top + 12;
+            let y_max = (work.bottom - win_h - 16).max(y_min);
+            let y = if win_h + 28 >= work_h {
+                work.top
+            } else {
+                y_ideal.clamp(y_min, y_max)
+            };
 
             SetWindowPos(
                 h,
@@ -189,12 +269,25 @@ pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
                 y,
                 0,
                 0,
-                SWP_NOSIZE | SWP_SHOWWINDOW,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+    }
+}
 
+/// Shows and centers the window horizontally on the monitor under the cursor (~14% from top)
+/// and brings it reliably to foreground.
+pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    position_hwnd_on_cursor_monitor(hwnd);
+    let h = hwnd as HWND;
+    unsafe {
         ShowWindow(h, SW_SHOW);
-        ShowWindow(h, SW_RESTORE);
+        if IsIconic(h) != 0 {
+            ShowWindow(h, SW_RESTORE);
+        }
         SetWindowPos(
             h,
             HWND_TOPMOST,
@@ -216,22 +309,37 @@ pub fn show_hwnd_on_cursor_monitor(hwnd: isize, topmost: bool) {
             );
         }
 
-        // Attach thread input to the current foreground thread so SetForegroundWindow
-        // works reliably even when triggered from the background hotkey/tray thread.
         let fg_hwnd = GetForegroundWindow();
-        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(h, std::ptr::null_mut());
         let fg_tid = if !fg_hwnd.is_null() {
             GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
         } else {
             0
         };
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached = fg_tid != 0
+            && target_tid != 0
+            && fg_tid != target_tid
+            && AttachThreadInput(target_tid, fg_tid, 1) != 0;
         let _ = BringWindowToTop(h);
         let _ = SetForegroundWindow(h);
         if attached {
-            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            let _ = AttachThreadInput(target_tid, fg_tid, 0);
         }
-        let _ = InvalidateRect(h, std::ptr::null(), 0);
+        let _ = RedrawWindow(
+            h,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN | RDW_INTERNALPAINT | RDW_UPDATENOW,
+        );
+    }
+}
+
+pub fn wake_hidden_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        PostMessageW(hwnd as HWND, WM_PAINT_MSG, 0, 0);
     }
 }
 
@@ -242,6 +350,60 @@ pub fn hide_hwnd(hwnd: isize) {
     unsafe {
         ShowWindow(hwnd as HWND, SW_HIDE);
     }
+}
+
+fn query_thread_cpu_100ns(thread: HANDLE) -> u64 {
+    unsafe {
+        let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        if GetThreadTimes(thread, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+            return 0;
+        }
+        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+        let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+        k.saturating_add(u)
+    }
+}
+
+/// Prevents eframe/winit from staying stuck in `ControlFlow::Poll` (100% of a CPU core)
+/// when the window is hidden (`SW_HIDE`, where Windows drops `RedrawWindow(RDW_INTERNALPAINT)`).
+/// Does nothing (0 CPU, 0 GPU calls) once the UI thread is asleep in `ControlFlow::Wait`.
+pub fn spawn_hidden_poll_guard(
+    hwnd: isize,
+    is_visible: impl Fn() -> bool + Send + 'static,
+    is_stopped: impl Fn() -> bool + Send + 'static,
+) {
+    if hwnd == 0 {
+        return;
+    }
+    let ui_tid = unsafe { GetCurrentThreadId() };
+    std::thread::spawn(move || {
+        let thread_handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, ui_tid) };
+        if thread_handle.is_null() {
+            return;
+        }
+
+        let mut prev_cpu = query_thread_cpu_100ns(thread_handle);
+        while !is_stopped() {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            if is_stopped() {
+                break;
+            }
+            let cur_cpu = query_thread_cpu_100ns(thread_handle);
+            let delta = cur_cpu.saturating_sub(prev_cpu);
+            prev_cpu = cur_cpu;
+
+            if !is_visible() && !is_window_visible(hwnd) && delta > 400_000 {
+                wake_hidden_hwnd(hwnd);
+            }
+        }
+
+        unsafe {
+            CloseHandle(thread_handle);
+        }
+    });
 }
 
 pub fn set_hwnd_topmost(hwnd: isize, topmost: bool) {
@@ -281,6 +443,15 @@ pub fn apply_dwm_style(hwnd: isize) {
             &border_color as *const u32 as *const _,
             std::mem::size_of::<u32>() as u32,
         );
+        SetWindowPos(
+            h,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
     }
 }
 
@@ -304,19 +475,44 @@ pub fn send_paste_to_window(self_hwnd: isize, target_hwnd: isize) {
     hide_hwnd(self_hwnd);
     unsafe {
         if target_hwnd != 0 && IsWindow(target_hwnd as HWND) != 0 {
-            SetForegroundWindow(target_hwnd as HWND);
+            let target = target_hwnd as HWND;
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            let fg_hwnd = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let attach_fg = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attach_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+            let _ = BringWindowToTop(target);
+            let _ = SetForegroundWindow(target);
+            if attach_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attach_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(55));
 
     unsafe {
-        let mut inputs = Vec::with_capacity(8);
+        let mut inputs = Vec::with_capacity(10);
         // Ensure modifier keys from hotkey/Shift+Enter aren't held down when sending Ctrl+V
-        if (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0 {
-            inputs.push(key_input(VK_MENU, true));
-        }
-        if (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0 {
-            inputs.push(key_input(VK_SHIFT, true));
+        for vk in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+            if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
+                inputs.push(key_input(vk, true));
+            }
         }
         const VK_V: u16 = 0x56;
         inputs.push(key_input(VK_CONTROL, false));
@@ -371,6 +567,14 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enable: bool) -> Result<(), String> {
+    // Resolve current_exe before opening registry handle so no handle leaks on error
+    let cmd_opt = if enable {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Some(format!("\"{}\" --minimized", exe.display()))
+    } else {
+        None
+    };
+
     unsafe {
         let key_w = to_wide(RUN_KEY);
         let val_w = to_wide(APP_VAL);
@@ -380,9 +584,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
             return Err(format!("RegOpenKeyExW failed: {}", open_res));
         }
 
-        let res = if enable {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let cmd = format!("\"{}\" --minimized", exe.display());
+        let res = if let Some(cmd) = cmd_opt {
             let cmd_w = to_wide(&cmd);
             RegSetValueExW(
                 hkey,

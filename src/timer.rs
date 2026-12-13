@@ -1,5 +1,8 @@
 use crate::i18n::Lang;
 use chrono::{Local, NaiveTime, Timelike};
+use std::time::{Duration, Instant};
+
+const MAX_TIMER_SECS: u64 = 365 * 24 * 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedTimer {
@@ -10,9 +13,47 @@ pub struct ParsedTimer {
 
 #[derive(Debug, Clone, Default)]
 pub struct StopwatchState {
-    pub elapsed_ms: u64,
-    pub running: bool,
+    pub accumulated: Duration,
+    pub started_at: Option<Instant>,
     pub laps: Vec<u64>,
+}
+
+impl StopwatchState {
+    pub fn is_running(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        match self.started_at {
+            Some(t) => self.accumulated.saturating_add(t.elapsed()),
+            None => self.accumulated,
+        }
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub fn toggle(&mut self) {
+        if let Some(t) = self.started_at.take() {
+            self.accumulated = self.accumulated.saturating_add(t.elapsed());
+        } else {
+            self.started_at = Some(Instant::now());
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.accumulated = Duration::ZERO;
+        self.started_at = None;
+        self.laps.clear();
+    }
+
+    pub fn record_lap(&mut self) {
+        let ms = self.elapsed_ms();
+        if ms > 0 {
+            self.laps.insert(0, ms);
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -27,7 +68,7 @@ pub fn parse_timer_command_with_lang(input: &str, lang: Lang) -> Option<ParsedTi
     }
 
     // Optional prefix ("timer ", "таймер ", "t ", "т ")
-    let lower_full = trimmed.to_ascii_lowercase();
+    let lower_full = trimmed.to_lowercase();
     let work = if let Some(rest) = strip_prefix_ci(trimmed, "timer ")
         .or_else(|| strip_prefix_ci(trimmed, "таймер "))
         .or_else(|| strip_prefix_ci(trimmed, "t "))
@@ -72,7 +113,7 @@ pub fn parse_timer_command_with_lang(input: &str, lang: Lang) -> Option<ParsedTi
         return Some(ParsedTimer {
             secs: diff,
             label,
-            display: format_countdown_ms(diff * 1000),
+            display: format_countdown_ms(diff.saturating_mul(1000)),
         });
     }
 
@@ -141,6 +182,7 @@ pub fn parse_timer_command_with_lang(input: &str, lang: Lang) -> Option<ParsedTi
     if total_secs == 0 {
         return None;
     }
+    total_secs = total_secs.min(MAX_TIMER_SECS);
 
     let label = work[consumed_bytes..].trim();
     let final_label = if label.is_empty() {
@@ -156,7 +198,7 @@ pub fn parse_timer_command_with_lang(input: &str, lang: Lang) -> Option<ParsedTi
     Some(ParsedTimer {
         secs: total_secs,
         label: final_label,
-        display: format_countdown_ms(total_secs * 1000),
+        display: format_countdown_ms(total_secs.saturating_mul(1000)),
     })
 }
 
