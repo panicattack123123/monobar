@@ -7,7 +7,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,6 +28,22 @@ pub use mono_core::win::{
 const MUTEX_NAME: &str = "Local\\MonobarSingleInstanceMutex";
 const SHOW_EVENT_NAME: &str = "Local\\MonobarShowWindowEvent";
 const APP_VAL: &str = "Monobar";
+
+pub fn should_hide_tray() -> bool {
+    if std::env::args().any(|a| a == "--no-tray") {
+        return true;
+    }
+    unsafe {
+        let name = to_wide("Local\\monohub_hide_child_trays");
+        let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
+        if !h.is_null() {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ForegroundInfo {

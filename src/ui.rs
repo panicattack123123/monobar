@@ -157,7 +157,11 @@ impl MonobarApp {
             .lock()
             .map(|d| d.settings.lang)
             .unwrap_or_default();
-        let tray = AppTray::new(cc.egui_ctx.clone(), state.clone(), hwnd, init_lang).ok();
+        let tray = if crate::win_api::should_hide_tray() {
+            None
+        } else {
+            AppTray::new(cc.egui_ctx.clone(), state.clone(), hwnd, init_lang).ok()
+        };
         let updater = {
             let st_en = state.clone();
             let st_stop = state.clone();
@@ -458,6 +462,19 @@ impl MonobarApp {
 
         if self.last_tooltip_update.elapsed() >= Duration::from_secs(2) {
             self.last_tooltip_update = Instant::now();
+            if crate::win_api::should_hide_tray() {
+                if self.tray.is_some() {
+                    self.tray = None;
+                }
+            } else if self.tray.is_none() {
+                let cur_lang = self
+                    .state
+                    .data
+                    .lock()
+                    .map(|d| d.settings.lang)
+                    .unwrap_or_default();
+                self.tray = AppTray::new(ctx.clone(), self.state.clone(), self.hwnd, cur_lang).ok();
+            }
             if let Some(ref tray) = self.tray {
                 if let Ok(d) = self.state.data.lock() {
                     let running_timer = d.timers.iter().find(|t| t.running && !t.finished);
