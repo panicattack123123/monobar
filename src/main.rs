@@ -18,6 +18,8 @@ use ui::MonobarApp;
 use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     let guard = match SingleInstanceGuard::acquire() {
         Some(g) => g,
         None => return Ok(()),

@@ -714,29 +714,14 @@ impl MonobarApp {
                             set_hwnd_topmost(self.hwnd, next);
                         }
 
-                        // Quiet Option B update badge (zero popups)
-                        let upd = self.updater.snapshot();
-                        if let Some(info) = upd.info {
-                            if info.is_newer && info.latest_tag != skipped_update_tag {
-                                ui.add_space(4.0);
-                                let upd_btn = egui::Button::new(
-                                    RichText::new(format!("↑ {}", info.latest_tag))
-                                        .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_PRIMARY),
-                                )
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                .rounding(Rounding::same(6.0))
-                                .min_size(Vec2::new(0.0, 24.0));
-                                let resp = ui.add(upd_btn).on_hover_text(lang.pick(
-                                    "Доступно обновление на GitHub Releases — открыть",
-                                    "New release available on GitHub — click to open",
-                                ));
-                                if resp.clicked() {
-                                    open_url(&info.release_url);
-                                }
-                            }
-                        }
+                        // Interactive in-app updater badge
+                        ui.add_space(4.0);
+                        mono_core::widgets::update_badge_interactive(
+                            ui,
+                            &self.updater,
+                            lang == Lang::Ru,
+                            24.0,
+                        );
 
                         // Remaining drag area between tabs and controls
                         let avail = ui.available_size();
@@ -3009,8 +2994,8 @@ impl MonobarApp {
                                                     .add(
                                                         egui::Button::new(
                                                             RichText::new(lang.pick(
-                                                                "Открыть релиз",
-                                                                "Open release",
+                                                                "Обновить",
+                                                                "Update",
                                                             ))
                                                             .font(FontId::new(
                                                                 11.0,
@@ -3024,7 +3009,7 @@ impl MonobarApp {
                                                     )
                                                     .clicked()
                                                 {
-                                                    open_url(&info.release_url);
+                                                    self.updater.open_modal();
                                                 }
                                                 let skipped =
                                                     info.latest_tag == settings.skipped_update_tag;
@@ -3440,6 +3425,20 @@ impl eframe::App for MonobarApp {
                         });
                 }
             });
+
+        let mut restart_for_update = false;
+        let is_ru = self.lang() == Lang::Ru;
+        mono_core::widgets::update_modal_overlay(ctx, &self.updater, "monobar", is_ru, || {
+            restart_for_update = true;
+        });
+        if restart_for_update {
+            self.force_quit = true;
+            self.state.stop.store(true, Ordering::Relaxed);
+            self.state.shutdown_daemon();
+            self.state.save_if_dirty();
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
 
         // Request next frame cleanly without ever scheduling repaints while hidden
         if self.startup_stage < 2 || self.pending_reveal {
