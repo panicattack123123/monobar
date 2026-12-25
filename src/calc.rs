@@ -535,12 +535,26 @@ fn tokenize(expr: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter(&mut self) -> Option<()> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -604,18 +618,24 @@ impl Parser {
     }
 
     fn parse_power(&mut self) -> Option<f64> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Token::Pow)) {
-            self.next();
-            let exp = self.parse_power()?;
-            Some(base.powf(exp))
-        } else {
-            Some(base)
-        }
+        self.enter()?;
+        let res = (|| {
+            let base = self.parse_unary()?;
+            if matches!(self.peek(), Some(Token::Pow)) {
+                self.next();
+                let exp = self.parse_power()?;
+                Some(base.powf(exp))
+            } else {
+                Some(base)
+            }
+        })();
+        self.leave();
+        res
     }
 
     fn parse_unary(&mut self) -> Option<f64> {
-        match self.peek() {
+        self.enter()?;
+        let res = match self.peek() {
             Some(Token::Plus) => {
                 self.next();
                 self.parse_unary()
@@ -625,20 +645,23 @@ impl Parser {
                 Some(-self.parse_unary()?)
             }
             _ => self.parse_primary(),
-        }
+        };
+        self.leave();
+        res
     }
 
     fn parse_primary(&mut self) -> Option<f64> {
-        match self.next()? {
-            Token::Num(n) => Some(n),
-            Token::LParen => {
+        self.enter()?;
+        let res = match self.next() {
+            Some(Token::Num(n)) => Some(n),
+            Some(Token::LParen) => {
                 let v = self.parse_expr()?;
                 match self.next() {
                     Some(Token::RParen) => Some(v),
                     _ => None,
                 }
             }
-            Token::Ident(name) => {
+            Some(Token::Ident(name)) => {
                 if matches!(self.peek(), Some(Token::LParen)) {
                     self.next();
                     let arg = self.parse_expr()?;
@@ -686,7 +709,9 @@ impl Parser {
                 }
             }
             _ => None,
-        }
+        };
+        self.leave();
+        res
     }
 }
 
@@ -695,7 +720,11 @@ fn eval_expr(expr: &str) -> Option<f64> {
     if tokens.is_empty() {
         return None;
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let val = parser.parse_expr()?;
     if parser.pos != parser.tokens.len() {
         return None;
@@ -761,6 +790,16 @@ mod tests {
         assert_eq!(evaluate("100 km to mi").unwrap().formatted, "62.13711922 mi");
         assert_eq!(evaluate("2048 mb в gb").unwrap().formatted, "2 GB");
         assert_eq!(evaluate("100 c to f").unwrap().formatted, "212 °F");
+    }
+
+    #[test]
+    fn test_edge_cases_div_zero_nan_and_deep_nesting() {
+        assert!(evaluate("10 / 0").is_none());
+        assert!(evaluate("10 % 0").is_none());
+        assert!(evaluate("sqrt(-4)").is_none());
+        assert!(evaluate("(-1) ^ 0.5").is_none());
+        let deep = format!("{}1+1{}", "(".repeat(90), ")".repeat(90));
+        assert!(evaluate(&deep).is_none());
     }
 
     #[test]

@@ -233,6 +233,16 @@ impl BarData {
     }
 
     pub fn load() -> Self {
+        // Remove any orphaned `_tmp_*.png` left behind by an interrupted image capture
+        if let Ok(entries) = fs::read_dir(Self::images_dir()) {
+            for e in entries.flatten() {
+                if let Some(name) = e.file_name().to_str() {
+                    if name.starts_with("_tmp_") && name.ends_with(".png") {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
         let path = Self::data_file();
         if path.exists() {
             if let Ok(raw) = fs::read_to_string(&path) {
@@ -264,16 +274,12 @@ impl BarData {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = Self::data_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let target = Self::data_file();
         if self.loaded_unreadable && target.exists() {
             return Err("Refusing to overwrite unreadable existing data.json".to_string());
         }
-        let tmp = dir.join("data.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        crate::win_api::replace_file_atomic(&tmp, &target)
+        crate::win_api::atomic_write(&target, json.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn alloc_id(&mut self) -> u64 {

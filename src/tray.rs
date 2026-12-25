@@ -8,7 +8,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::clipboard::{SharedState, UiEvent};
 use crate::i18n::Lang;
 use crate::win_api::{
-    get_foreground_hwnd, hide_hwnd, is_external_paste_target, is_window_visible, wake_hidden_hwnd,
+    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_external_paste_target, is_window_visible,
+    wake_hidden_hwnd,
 };
 
 pub enum TrayAction {
@@ -34,7 +35,7 @@ impl AppTray {
         lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new(lang.pick("Открыть monobar", "Open monobar"), true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть mono.bar", "Open mono.bar"), true, None);
         let item_notes = MenuItem::new(lang.pick("Заметки (Scratchpad)", "Notes (Scratchpad)"), true, None);
         let item_folder = MenuItem::new(lang.pick("Папка данных", "Data folder"), true, None);
         let item_quit = MenuItem::new(lang.pick("Выход", "Quit"), true, None);
@@ -51,11 +52,16 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
-        let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
+        let icon = if get_system_dpi() <= 96 {
+            let rgba = include_bytes!("../assets/icon_16.rgba").to_vec();
+            Icon::from_rgba(rgba, 16, 16).map_err(|e| e.to_string())?
+        } else {
+            let rgba = include_bytes!("../assets/icon_32.rgba").to_vec();
+            Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?
+        };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip(lang.pick("monobar — быстрая панель", "monobar — quick bar"))
+            .with_tooltip(lang.pick("mono.bar — быстрая панель", "mono.bar — quick bar"))
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
@@ -130,13 +136,13 @@ impl AppTray {
     }
 
     pub fn set_lang(&self, lang: Lang) {
-        self.item_open.set_text(lang.pick("Открыть monobar", "Open monobar"));
+        self.item_open.set_text(lang.pick("Открыть mono.bar", "Open mono.bar"));
         self.item_notes.set_text(lang.pick("Заметки (Scratchpad)", "Notes (Scratchpad)"));
         self.item_folder.set_text(lang.pick("Папка данных", "Data folder"));
         self.item_quit.set_text(lang.pick("Выход", "Quit"));
         let _ = self
             .tray
-            .set_tooltip(Some(lang.pick("monobar — быстрая панель", "monobar — quick bar")));
+            .set_tooltip(Some(lang.pick("mono.bar — быстрая панель", "mono.bar — quick bar")));
     }
 
     pub fn set_tooltip(&self, text: &str) {

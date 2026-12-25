@@ -413,7 +413,10 @@ fn handle_clipboard_update(dctx: &DaemonCtx) {
                     let img_dir = BarData::images_dir();
                     let _ = fs::create_dir_all(&img_dir);
                     let dest = img_dir.join(&fname);
-                    let _ = replace_file_atomic(Path::new(&temp_raw_marker), &dest);
+                    if replace_file_atomic(Path::new(&temp_raw_marker), &dest).is_err() {
+                        let _ = fs::remove_file(&temp_raw_marker);
+                        return;
+                    }
                     let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
                     ClipContent::Image {
                         filename: fname,
@@ -572,6 +575,9 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let width = w as u32;
+    if width > 4096 || height > 4096 {
+        return None;
+    }
     let top_down = h_signed < 0;
     let bpp = hdr.biBitCount;
 
@@ -627,7 +633,10 @@ fn decode_dib_to_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     }
 
     let src = &bytes[pixel_offset..];
-    let mut rgba = vec![255u8; (width as usize) * (height as usize) * 4];
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let mut rgba = vec![255u8; rgba_len];
     let mut any_non_zero_alpha = false;
     let explicit_no_alpha = matches!(bitfield_masks, Some((_, _, _, 0)));
 

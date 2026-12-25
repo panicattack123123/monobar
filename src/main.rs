@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monobar")
+            .with_title("mono.bar")
             .with_icon(app_icon)
             .with_inner_size([840.0, 560.0])
             .with_min_inner_size([680.0, 460.0])
@@ -49,7 +49,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "monobar",
+        "mono.bar",
         options,
         Box::new(move |cc| Ok(Box::new(MonobarApp::new(cc, shared, guard, start_minimized)))),
     )
