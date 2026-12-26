@@ -19,6 +19,7 @@ use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
+    mono_core::win::enable_per_monitor_dpi();
 
     let guard = match SingleInstanceGuard::acquire() {
         Some(g) => g,
@@ -44,6 +45,8 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([680.0, 460.0])
             .with_decorations(false)
             .with_transparent(false)
+            .with_taskbar(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };

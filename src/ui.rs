@@ -28,11 +28,12 @@ use crate::timer::{
 };
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
-    is_external_paste_target, is_window_visible, park_hwnd_offscreen, play_chime_wav,
-    position_hwnd_on_cursor_monitor, send_paste_to_window, set_autostart, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, truncate_utf8, wake_hidden_hwnd,
-    SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, hide_window_and_restore_focus,
+    is_autostart_enabled, is_external_paste_target, is_monitor_in_fullscreen, is_window_visible,
+    monitor_for_hwnd, park_hwnd_offscreen, play_chime_wav, position_hwnd_on_cursor_monitor,
+    query_fullscreen_state, send_paste_to_window, set_autostart, set_hwnd_topmost,
+    show_hwnd_noactivate_topmost, show_window_fullscreen_aware, truncate_utf8, wake_hidden_hwnd,
+    MonitorTarget, RevealOptions, SingleInstanceGuard, WinEventFullscreenWatcher, WindowAnchor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,7 @@ pub struct MonobarApp {
     theme: ThemeSync,
     _instance_guard: Arc<SingleInstanceGuard>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    fs_watcher: WinEventFullscreenWatcher,
     shutdown_requested: Arc<AtomicBool>,
     tray: Option<AppTray>,
     updater: UpdaterHandle,
@@ -93,6 +95,12 @@ pub struct MonobarApp {
     was_visible: bool,
     pending_reveal: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
+    ever_had_focus: bool,
+    last_blur: Option<Instant>,
+    reveal_from_hotkey: bool,
+    hidden_by_fullscreen: bool,
 
     // Clipboard tab state
     search_query: String,
@@ -188,10 +196,30 @@ impl MonobarApp {
         // Spawn Win32 clipboard + hotkey daemon
         spawn_daemon(state.clone(), cc.egui_ctx.clone());
 
-        // Background thread for relaunch wakeups, active timer countdowns, and periodic saves
+        // Zero-wakeup single-instance wake listener (INFINITE wait)
         let guard = Arc::new(instance_guard);
         {
             let g = guard.clone();
+            let ctx = cc.egui_ctx.clone();
+            let st = state.clone();
+            std::thread::spawn(move || {
+                while g.wait_show_until_stopped() {
+                    if st.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let fg = get_foreground_hwnd();
+                    if is_external_paste_target(fg, hwnd) {
+                        st.last_external_hwnd.store(fg, Ordering::Relaxed);
+                    }
+                    st.push_event(UiEvent::ShowPopup { from_hotkey: false });
+                    wake_hidden_hwnd(hwnd);
+                    ctx.request_repaint();
+                }
+            });
+        }
+
+        // Background thread for active timer countdowns and dirty saves (adaptive idle cadence)
+        {
             let ctx = cc.egui_ctx.clone();
             let st = state.clone();
             let wav = chime_wav.clone();
@@ -199,23 +227,12 @@ impl MonobarApp {
                 let mut last_tick = Instant::now();
                 let mut last_save = Instant::now();
                 while !st.stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(200) {
-                        let fg = get_foreground_hwnd();
-                        if is_external_paste_target(fg, hwnd) {
-                            st.last_external_hwnd.store(fg, Ordering::Relaxed);
-                        }
-                        st.push_event(UiEvent::ShowPopup);
-                        st.visible.store(true, Ordering::Relaxed);
-                        wake_hidden_hwnd(hwnd);
-                        ctx.request_repaint();
-                    }
-
                     let elapsed_ms = last_tick.elapsed().as_millis() as u64;
                     last_tick = Instant::now();
+                    let mut any_running = false;
                     if elapsed_ms > 0 {
                         let mut finished_labels = Vec::new();
                         let mut sound_enabled = true;
-                        let mut any_running = false;
                         if let Ok(mut d) = st.data.lock() {
                             sound_enabled = d.settings.sound_on_timer;
                             for t in d.timers.iter_mut() {
@@ -238,12 +255,19 @@ impl MonobarApp {
                             if sound_enabled {
                                 play_chime_wav(&wav);
                             }
+                            // On-demand fullscreen check: never force-pop monobar & steal focus over a fullscreen game/video.
+                            let suppress_popup = query_fullscreen_state(hwnd).is_fullscreen();
                             for lbl in finished_labels {
-                                st.push_event(UiEvent::TimerFinished(lbl));
+                                st.push_event(UiEvent::TimerFinished {
+                                    label: lbl,
+                                    suppress_popup,
+                                });
                             }
-                            st.visible.store(true, Ordering::Relaxed);
-                            wake_hidden_hwnd(hwnd);
-                            ctx.request_repaint();
+                            if !suppress_popup {
+                                st.visible.store(true, Ordering::Relaxed);
+                                wake_hidden_hwnd(hwnd);
+                                ctx.request_repaint();
+                            }
                         } else if any_running && st.visible.load(Ordering::Relaxed) {
                             ctx.request_repaint();
                         }
@@ -253,6 +277,15 @@ impl MonobarApp {
                         last_save = Instant::now();
                         st.save_if_dirty();
                     }
+
+                    let sleep_ms = if any_running {
+                        250
+                    } else if st.dirty.load(Ordering::Relaxed) {
+                        1000
+                    } else {
+                        2000
+                    };
+                    std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
         }
@@ -267,17 +300,18 @@ impl MonobarApp {
             })
             .unwrap_or((1, None));
 
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let st = state.clone();
-                move || st.visible.load(Ordering::Relaxed)
-            },
-            {
-                let st = state.clone();
-                move || st.stop.load(Ordering::Relaxed)
-            },
-        );
+        // Event-driven fullscreen watcher (SetWinEventHook + GetMessageW, 0% CPU in idle).
+        // Active only while pinned so pinned monobar hides/yields to fullscreen on its specific monitor
+        // and automatically restores once fullscreen exits.
+        let fs_watcher = WinEventFullscreenWatcher::spawn(hwnd, false, {
+            let st = state.clone();
+            let ctx = cc.egui_ctx.clone();
+            move |is_fs| {
+                st.push_event(UiEvent::FullscreenChanged(is_fs));
+                wake_hidden_hwnd(hwnd);
+                ctx.request_repaint();
+            }
+        });
 
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
@@ -295,6 +329,7 @@ impl MonobarApp {
             theme,
             _instance_guard: guard,
             _shutdown_listener,
+            fs_watcher,
             shutdown_requested,
             tray,
             updater,
@@ -308,6 +343,12 @@ impl MonobarApp {
             was_visible: !start_minimized,
             pending_reveal: false,
             repaint_burst: 2,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
+            ever_had_focus: false,
+            last_blur: None,
+            reveal_from_hotkey: false,
+            hidden_by_fullscreen: false,
             search_query: String::new(),
             clip_filter: ClipFilter::All,
             selected_clip_id: first_clip_id,
@@ -346,7 +387,46 @@ impl MonobarApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        let pinned = self.state.pinned.load(Ordering::Relaxed);
+        self.theme.sync_now(ctx, self.hwnd);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 840.0,
+                height_logical: 560.0,
+                anchor: WindowAnchor::Center,
+                monitor: if self.reveal_from_hotkey {
+                    MonitorTarget::ActiveOrCursor
+                } else {
+                    MonitorTarget::Cursor
+                },
+                always_topmost: pinned,
+                toolwindow: true,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+            if is_external_paste_target(out.prev_fg_hwnd, self.hwnd) {
+                self.state
+                    .last_external_hwnd
+                    .store(out.prev_fg_hwnd, Ordering::Relaxed);
+            }
+        }
+        self.temp_topmost = out.topmost_applied;
+        self.ever_had_focus = out.focused;
+        self.hidden_by_fullscreen = false;
+        self.fs_watcher.set_active(pinned);
+        self.apply_dwm();
+        self.shown_at = Instant::now();
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
+        self.set_visible_with_reason(ctx, show, false);
+    }
+
+    fn set_visible_with_reason(&mut self, ctx: &egui::Context, show: bool, from_blur: bool) {
         self.state.visible.store(show, Ordering::Relaxed);
         if show {
             let fg = get_foreground_hwnd();
@@ -364,47 +444,61 @@ impl MonobarApp {
                 wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                let pinned = self.state.pinned.load(Ordering::Relaxed);
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                self.apply_dwm();
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
         } else {
+            if from_blur {
+                self.last_blur = Some(Instant::now());
+            }
             self.was_visible = false;
             self.pending_reveal = false;
+            self.ever_had_focus = false;
+            self.hidden_by_fullscreen = false;
+            self.fs_watcher.set_active(false);
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = if from_blur {
+                self.prev_fg_hwnd = 0;
+                0
+            } else {
+                let p = std::mem::take(&mut self.prev_fg_hwnd);
+                if p != 0 {
+                    p
+                } else {
+                    self.state.last_external_hwnd.load(Ordering::Relaxed)
+                }
+            };
+            let drop_tm = std::mem::take(&mut self.temp_topmost)
+                || !self.state.pinned.load(Ordering::Relaxed);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
     fn handle_events_and_tray(&mut self, ctx: &egui::Context) {
         for ev in self.state.drain_events() {
             match ev {
-                UiEvent::TogglePopup | UiEvent::ShowPopup => {
-                    if self.state.visible.load(Ordering::Relaxed) {
-                        self.shown_at = Instant::now();
-                        if self.tab == Tab::Clipboard {
-                            self.focus_search_pending = true;
-                        }
-                        if self.startup_stage >= 2
-                            && self.was_visible
-                            && !self.pending_reveal
-                            && is_window_visible(self.hwnd)
-                        {
-                            let pinned = self.state.pinned.load(Ordering::Relaxed);
-                            self.theme.sync_now(ctx, self.hwnd);
-                            show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                            self.apply_dwm();
-                            self.dwm_applied = true;
-                            self.repaint_burst = 2;
-                        } else {
-                            self.dwm_applied = false;
+                UiEvent::TogglePopup { from_hotkey } => {
+                    let currently_open = self.was_visible
+                        && !self.hidden_by_fullscreen
+                        && is_window_visible(self.hwnd);
+                    if currently_open {
+                        self.set_visible(ctx, false);
+                    } else {
+                        let recently_blurred = !from_hotkey
+                            && self
+                                .last_blur
+                                .map(|t| t.elapsed() < Duration::from_millis(220))
+                                .unwrap_or(false);
+                        if !recently_blurred {
+                            self.reveal_from_hotkey = from_hotkey;
+                            self.set_visible(ctx, true);
                         }
                     }
+                }
+                UiEvent::ShowPopup { from_hotkey } => {
+                    self.reveal_from_hotkey = from_hotkey;
+                    self.set_visible(ctx, true);
                 }
                 UiEvent::NewClipAdded => {
                     if let Ok(d) = self.state.data.lock() {
@@ -415,25 +509,36 @@ impl MonobarApp {
                             .retain(|id, _| d.clips.iter().any(|c| c.id == *id));
                     }
                 }
-                UiEvent::TimerFinished(lbl) => {
+                UiEvent::TimerFinished {
+                    label,
+                    suppress_popup,
+                } => {
                     let lang = self.lang();
                     self.tab = Tab::Timers;
-                    self.shown_at = Instant::now();
-                    if self.startup_stage >= 2
-                        && self.was_visible
-                        && !self.pending_reveal
-                        && is_window_visible(self.hwnd)
-                    {
-                        let pinned = self.state.pinned.load(Ordering::Relaxed);
-                        self.theme.sync_now(ctx, self.hwnd);
-                        show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                        self.apply_dwm();
-                        self.dwm_applied = true;
-                        self.repaint_burst = 2;
-                    } else {
-                        self.dwm_applied = false;
+                    self.show_toast(format!("{}: {}", lang.pick("Время вышло", "Time's up"), label));
+                    if !suppress_popup {
+                        self.reveal_from_hotkey = false;
+                        self.set_visible(ctx, true);
                     }
-                    self.show_toast(format!("{}: {}", lang.pick("Время вышло", "Time's up"), lbl));
+                }
+                UiEvent::FullscreenChanged(is_fs) => {
+                    let is_pinned = self.state.pinned.load(Ordering::Relaxed);
+                    if !is_pinned {
+                        self.hidden_by_fullscreen = false;
+                        self.fs_watcher.set_active(false);
+                    } else if is_fs && self.was_visible && !self.hidden_by_fullscreen {
+                        // Yield cleanly to fullscreen game/video on monobar's monitor.
+                        self.hidden_by_fullscreen = true;
+                        set_hwnd_topmost(self.hwnd, false);
+                        hide_hwnd(self.hwnd);
+                    } else if !is_fs && self.hidden_by_fullscreen && self.was_visible {
+                        // Automatically return when fullscreen exits on this monitor (without stealing focus).
+                        self.hidden_by_fullscreen = false;
+                        show_hwnd_noactivate_topmost(self.hwnd);
+                        self.apply_dwm();
+                        self.repaint_burst = 2;
+                        ctx.request_repaint();
+                    }
                 }
             }
         }
@@ -449,21 +554,8 @@ impl MonobarApp {
                 TrayAction::OpenNotes => {
                     self.tab = Tab::Notes;
                     self.focus_search_pending = false;
-                    self.shown_at = Instant::now();
-                    if self.startup_stage >= 2
-                        && self.was_visible
-                        && !self.pending_reveal
-                        && is_window_visible(self.hwnd)
-                    {
-                        let pinned = self.state.pinned.load(Ordering::Relaxed);
-                        self.theme.sync_now(ctx, self.hwnd);
-                        show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                        self.apply_dwm();
-                        self.dwm_applied = true;
-                        self.repaint_burst = 2;
-                    } else {
-                        self.dwm_applied = false;
-                    }
+                    self.reveal_from_hotkey = false;
+                    self.set_visible(ctx, true);
                 }
                 TrayAction::OpenDataFolder => {
                     let dir = BarData::data_dir();
@@ -726,7 +818,21 @@ impl MonobarApp {
                         {
                             let next = !is_pinned;
                             self.state.pinned.store(next, Ordering::Relaxed);
-                            set_hwnd_topmost(self.hwnd, next);
+                            self.fs_watcher.set_active(next);
+                            if next {
+                                let on_fs_mon = monitor_for_hwnd(self.hwnd)
+                                    .is_some_and(|m| is_monitor_in_fullscreen(m.hmonitor, self.hwnd));
+                                if on_fs_mon {
+                                    self.hidden_by_fullscreen = true;
+                                    set_hwnd_topmost(self.hwnd, false);
+                                    hide_hwnd(self.hwnd);
+                                } else {
+                                    set_hwnd_topmost(self.hwnd, true);
+                                }
+                            } else {
+                                self.hidden_by_fullscreen = false;
+                                set_hwnd_topmost(self.hwnd, false);
+                            }
                         }
 
                         // Interactive in-app updater badge
@@ -3157,23 +3263,20 @@ impl eframe::App for MonobarApp {
         let is_pinned = self.state.pinned.load(Ordering::Relaxed);
 
         if self.startup_stage >= 2 {
-            if is_vis && !self.pending_reveal && (!self.was_visible || !is_window_visible(self.hwnd)) {
+            if is_vis
+                && !self.pending_reveal
+                && !self.hidden_by_fullscreen
+                && (!self.was_visible || !is_window_visible(self.hwnd))
+            {
                 self.was_visible = true;
                 self.pending_reveal = true;
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
-                self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                self.set_visible(ctx, false);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-                self.apply_dwm();
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
                 if self.tab == Tab::Clipboard {
                     self.focus_search_pending = true;
@@ -3184,29 +3287,32 @@ impl eframe::App for MonobarApp {
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.state.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            self.theme.sync_now(ctx, self.hwnd);
-            show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-            self.apply_dwm();
-            self.shown_at = Instant::now();
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.state.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
             if self.tab == Tab::Clipboard {
                 self.focus_search_pending = true;
             }
+        }
+
+        if self.hidden_by_fullscreen && !force_render_frame {
+            return;
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
@@ -3216,6 +3322,10 @@ impl eframe::App for MonobarApp {
 
         if is_vis && !self.pending_reveal {
             self.theme.poll(ctx, self.hwnd);
+            let fg = get_foreground_hwnd();
+            if fg == self.hwnd {
+                self.ever_had_focus = true;
+            }
             let modal_open = self.updater.snapshot().modal_open;
             let auto_hide = self
                 .state
@@ -3226,13 +3336,13 @@ impl eframe::App for MonobarApp {
             if auto_hide
                 && !is_pinned
                 && !modal_open
+                && self.ever_had_focus
                 && self.shown_at.elapsed() > Duration::from_millis(380)
+                && fg != 0
+                && fg != self.hwnd
             {
-                let fg = get_foreground_hwnd();
-                if fg != 0 && fg != self.hwnd {
-                    self.set_visible(ctx, false);
-                    is_vis = false;
-                }
+                self.set_visible_with_reason(ctx, false, true);
+                is_vis = false;
             }
         }
 
@@ -3245,7 +3355,8 @@ impl eframe::App for MonobarApp {
                 } else if self.tab == Tab::Clipboard && !self.search_query.is_empty() {
                     self.search_query.clear();
                     self.focus_search_pending = true;
-                } else if !ctx.wants_keyboard_input() {
+                } else if self.tab == Tab::Clipboard || !ctx.wants_keyboard_input() {
+                    // Single Esc closes Clipboard tab immediately even when search input is auto-focused.
                     self.set_visible(ctx, false);
                     is_vis = false;
                 }
@@ -3307,6 +3418,7 @@ impl eframe::App for MonobarApp {
         if restart_for_update {
             self.force_quit = true;
             self.state.stop.store(true, Ordering::Relaxed);
+            self._instance_guard.signal_waiter();
             self.state.shutdown_daemon();
             self.state.save_if_dirty();
             ctx.send_viewport_cmd(ViewportCommand::Close);

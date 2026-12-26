@@ -29,8 +29,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::i18n::Lang;
 use crate::model::{classify_text, BarData, ClipContent, HotkeyPreset};
 use crate::win_api::{
-    get_foreground_hwnd, get_foreground_info, hide_hwnd, is_external_paste_target,
-    is_window_visible, replace_file_atomic, to_wide, wake_hidden_hwnd,
+    get_foreground_hwnd, get_foreground_info, is_external_paste_target, replace_file_atomic,
+    to_wide, wake_hidden_hwnd,
 };
 
 const CF_DIB: u32 = 8;
@@ -43,10 +43,11 @@ const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
-    TogglePopup,
-    ShowPopup,
+    TogglePopup { from_hotkey: bool },
+    ShowPopup { from_hotkey: bool },
     NewClipAdded,
-    TimerFinished(String),
+    TimerFinished { label: String, suppress_popup: bool },
+    FullscreenChanged(bool),
 }
 
 pub struct SharedState {
@@ -271,20 +272,13 @@ unsafe extern "system" fn daemon_wnd_proc(
             WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
                 let main_hwnd = dctx.shared.main_hwnd.load(Ordering::Relaxed);
                 let fg = get_foreground_hwnd();
-                let open_and_focused = is_window_visible(main_hwnd) && fg == main_hwnd;
-
-                if open_and_focused {
-                    dctx.shared.visible.store(false, Ordering::Relaxed);
-                    hide_hwnd(main_hwnd);
-                } else {
-                    if is_external_paste_target(fg, main_hwnd) {
-                        dctx.shared.last_external_hwnd.store(fg, Ordering::Relaxed);
-                    }
-                    dctx.shared.push_event(UiEvent::TogglePopup);
-                    dctx.shared.visible.store(true, Ordering::Relaxed);
-                    wake_hidden_hwnd(main_hwnd);
-                    dctx.egui_ctx.request_repaint();
+                if is_external_paste_target(fg, main_hwnd) {
+                    dctx.shared.last_external_hwnd.store(fg, Ordering::Relaxed);
                 }
+                dctx.shared
+                    .push_event(UiEvent::TogglePopup { from_hotkey: true });
+                wake_hidden_hwnd(main_hwnd);
+                dctx.egui_ctx.request_repaint();
                 return 0;
             }
             WM_CLIPBOARDUPDATE => {

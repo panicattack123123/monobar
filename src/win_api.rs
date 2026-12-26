@@ -11,18 +11,20 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNOACTIVATE,
 };
 
 pub use mono_core::win::{
     apply_dwm_style_for_theme, atomic_write, get_foreground_hwnd, get_system_dpi, hide_hwnd,
-    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, truncate_utf8, wake_hidden_hwnd,
+    hide_window_and_restore_focus, is_monitor_in_fullscreen, is_window_visible, monitor_for_hwnd,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, query_fullscreen_state, set_hwnd_topmost,
+    show_window_fullscreen_aware, to_wide, truncate_utf8, wake_hidden_hwnd, MonitorTarget,
+    RevealOptions, WinEventFullscreenWatcher, WindowAnchor,
 };
 
 const MUTEX_NAME: &str = "Local\\MonobarSingleInstanceMutex";
@@ -57,9 +59,23 @@ impl SingleInstanceGuard {
         mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
     }
 
-    pub fn wait_show_requested(&self, timeout_ms: u32) -> bool {
-        self.0.wait_show_requested(timeout_ms)
+    pub fn wait_show_until_stopped(&self) -> bool {
+        self.0.wait_show_until_stopped()
     }
+
+    pub fn signal_waiter(&self) {
+        self.0.signal_waiter();
+    }
+}
+
+pub fn show_hwnd_noactivate_topmost(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
+    }
+    set_hwnd_topmost(hwnd_raw, true);
 }
 
 pub fn is_autostart_enabled() -> bool {
@@ -159,12 +175,13 @@ pub fn get_foreground_info() -> Option<ForegroundInfo> {
 }
 
 fn key_input(vk: u16, up: bool) -> INPUT {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
+                wScan: scan,
                 dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                 time: 0,
                 dwExtraInfo: 0,
@@ -175,44 +192,49 @@ fn key_input(vk: u16, up: bool) -> INPUT {
 
 /// Hides monobar, restores focus to `target_hwnd`, and simulates Ctrl+V.
 pub fn send_paste_to_window(self_hwnd: isize, target_hwnd: isize) {
+    set_hwnd_topmost(self_hwnd, false);
     hide_hwnd(self_hwnd);
+    if target_hwnd == 0 {
+        return;
+    }
     unsafe {
-        if target_hwnd != 0 && IsWindow(target_hwnd as HWND) != 0 {
-            let target = target_hwnd as HWND;
-            if IsIconic(target) != 0 {
-                ShowWindow(target, SW_RESTORE);
-            }
-            let fg_hwnd = GetForegroundWindow();
-            let cur_tid = GetCurrentThreadId();
-            let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
-            let fg_tid = if !fg_hwnd.is_null() {
-                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
-            } else {
-                0
-            };
-            let attach_fg = fg_tid != 0
-                && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-            let attach_target = target_tid != 0
-                && target_tid != cur_tid
-                && target_tid != fg_tid
-                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
-            let _ = BringWindowToTop(target);
-            let _ = SetForegroundWindow(target);
-            if attach_target {
-                let _ = AttachThreadInput(cur_tid, target_tid, 0);
-            }
-            if attach_fg {
-                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
-            }
+        let target = target_hwnd as HWND;
+        if IsWindow(target) == 0 {
+            return;
+        }
+        if IsIconic(target) != 0 {
+            ShowWindow(target, SW_RESTORE);
+        }
+        let fg_hwnd = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(target, std::ptr::null_mut());
+        let fg_tid = if !fg_hwnd.is_null() {
+            GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let attach_fg = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attach_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+        if attach_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attach_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(55));
 
     unsafe {
-        let mut inputs = Vec::with_capacity(10);
+        let mut inputs = Vec::with_capacity(12);
         // Ensure modifier keys from hotkey/Shift+Enter aren't held down when sending Ctrl+V
-        for vk in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN] {
+        for vk in [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN] {
             if (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 {
                 inputs.push(key_input(vk, true));
             }

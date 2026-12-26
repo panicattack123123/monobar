@@ -8,8 +8,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::clipboard::{SharedState, UiEvent};
 use crate::i18n::Lang;
 use crate::win_api::{
-    get_foreground_hwnd, get_system_dpi, hide_hwnd, is_external_paste_target, is_window_visible,
-    wake_hidden_hwnd,
+    get_foreground_hwnd, get_system_dpi, is_external_paste_target, wake_hidden_hwnd,
 };
 
 pub enum TrayAction {
@@ -78,19 +77,12 @@ impl AppTray {
             } = event
             {
                 let fg = get_foreground_hwnd();
-                let open_and_focused = is_window_visible(hwnd) && fg == hwnd;
-                if open_and_focused {
-                    sh_icon.visible.store(false, Ordering::Relaxed);
-                    hide_hwnd(hwnd);
-                } else {
-                    if is_external_paste_target(fg, hwnd) {
-                        sh_icon.last_external_hwnd.store(fg, Ordering::Relaxed);
-                    }
-                    sh_icon.push_event(UiEvent::ShowPopup);
-                    sh_icon.visible.store(true, Ordering::Relaxed);
-                    wake_hidden_hwnd(hwnd);
-                    ctx_icon.request_repaint();
+                if is_external_paste_target(fg, hwnd) {
+                    sh_icon.last_external_hwnd.store(fg, Ordering::Relaxed);
                 }
+                sh_icon.push_event(UiEvent::TogglePopup { from_hotkey: false });
+                wake_hidden_hwnd(hwnd);
+                ctx_icon.request_repaint();
             }
         }));
 
@@ -98,14 +90,12 @@ impl AppTray {
         let sh_menu = shared;
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == id_open {
-                sh_menu.push_event(UiEvent::ShowPopup);
-                sh_menu.visible.store(true, Ordering::Relaxed);
+                sh_menu.push_event(UiEvent::ShowPopup { from_hotkey: false });
                 wake_hidden_hwnd(hwnd);
                 ctx_menu.request_repaint();
             } else if event.id == id_notes {
                 let _ = tx.send(TrayAction::OpenNotes);
-                sh_menu.push_event(UiEvent::ShowPopup);
-                sh_menu.visible.store(true, Ordering::Relaxed);
+                sh_menu.push_event(UiEvent::ShowPopup { from_hotkey: false });
                 wake_hidden_hwnd(hwnd);
                 ctx_menu.request_repaint();
             } else if event.id == id_folder {
