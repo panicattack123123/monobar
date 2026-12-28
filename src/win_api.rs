@@ -7,7 +7,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows_sys::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOWNOACTIVATE,
+    IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
 };
 
 pub use mono_core::win::{
@@ -32,19 +32,7 @@ const SHOW_EVENT_NAME: &str = "Local\\MonobarShowWindowEvent";
 const APP_VAL: &str = "Monobar";
 
 pub fn should_hide_tray() -> bool {
-    if std::env::args().any(|a| a == "--no-tray") {
-        return true;
-    }
-    unsafe {
-        let name = to_wide("Local\\monohub_hide_child_trays");
-        let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
-        if !h.is_null() {
-            let _ = CloseHandle(h);
-            true
-        } else {
-            false
-        }
-    }
+    mono_core::win::should_hide_child_tray()
 }
 
 #[derive(Debug, Clone)]
@@ -69,13 +57,7 @@ impl SingleInstanceGuard {
 }
 
 pub fn show_hwnd_noactivate_topmost(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    unsafe {
-        ShowWindow(hwnd_raw as HWND, SW_SHOWNOACTIVATE);
-    }
-    set_hwnd_topmost(hwnd_raw, true);
+    mono_core::win::show_hwnd_noactivate_topmost(hwnd_raw);
 }
 
 pub fn is_autostart_enabled() -> bool {
