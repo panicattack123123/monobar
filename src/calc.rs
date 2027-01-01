@@ -588,16 +588,16 @@ impl Parser {
     }
 
     fn parse_term(&mut self) -> Option<f64> {
-        let mut left = self.parse_power()?;
+        let mut left = self.parse_unary()?;
         while let Some(tok) = self.peek() {
             match tok {
                 Token::Mul => {
                     self.next();
-                    left *= self.parse_power()?;
+                    left *= self.parse_unary()?;
                 }
                 Token::Div => {
                     self.next();
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs == 0.0 {
                         return None;
                     }
@@ -605,7 +605,7 @@ impl Parser {
                 }
                 Token::Mod => {
                     self.next();
-                    let rhs = self.parse_power()?;
+                    let rhs = self.parse_unary()?;
                     if rhs == 0.0 {
                         return None;
                     }
@@ -620,10 +620,10 @@ impl Parser {
     fn parse_power(&mut self) -> Option<f64> {
         self.enter()?;
         let res = (|| {
-            let base = self.parse_unary()?;
+            let base = self.parse_primary()?;
             if matches!(self.peek(), Some(Token::Pow)) {
                 self.next();
-                let exp = self.parse_power()?;
+                let exp = self.parse_unary()?;
                 Some(base.powf(exp))
             } else {
                 Some(base)
@@ -644,7 +644,7 @@ impl Parser {
                 self.next();
                 Some(-self.parse_unary()?)
             }
-            _ => self.parse_primary(),
+            _ => self.parse_power(),
         };
         self.leave();
         res
@@ -771,6 +771,11 @@ mod tests {
         assert_eq!(evaluate("12,5 * 2 + (10 - 4) / 3").unwrap().formatted, "27");
         assert_eq!(evaluate("0.1 + 0.2").unwrap().formatted, "0.3");
         assert_eq!(evaluate("2 ^ 10").unwrap().formatted, "1024");
+        assert_eq!(evaluate("-2^2").unwrap().formatted, "-4");
+        assert_eq!(evaluate("(-2)^2").unwrap().formatted, "4");
+        assert_eq!(evaluate("2^-2").unwrap().formatted, "0.25");
+        assert_eq!(evaluate("2^3^2").unwrap().formatted, "512");
+        assert_eq!(evaluate("3*-2^2").unwrap().formatted, "-12");
         assert_eq!(evaluate("sqrt(144) + 8").unwrap().formatted, "20");
     }
 
